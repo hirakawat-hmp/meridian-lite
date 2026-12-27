@@ -14,17 +14,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
         model: [geo, geo_all, national_all]
         seed: [1, 2, 3]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 350
     defaults:
       run:
         shell: bash
         working-directory: golden
     env:
-      BENCH_OS: ${{ matrix.os }}
+      BENCH_OS: ubuntu-latest
       UV_NO_SYNC: "1"
       PYTHONUTF8: "1"
     steps:
@@ -34,15 +33,13 @@ jobs:
       - run: uv sync --frozen
       - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
       - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
-      - if: runner.os == 'Windows'
-        run: uv pip install psutil
       # 同じマシンで続けて測る
       - run: uv run python benchmark.py run ${{ matrix.model }} rust ${{ matrix.seed }} rust.json
       - run: uv run python benchmark.py run ${{ matrix.model }} stock ${{ matrix.seed }} stock.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ${{ matrix.os }}-${{ matrix.model }}-${{ matrix.seed }}
+          name: ${{ matrix.model }}-${{ matrix.seed }}
           path: golden/*.json
   table:
     needs: sample

@@ -21,10 +21,6 @@ SAMPLING = dict(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 
 
 def peak_mb():
-    if sys.platform == "win32":
-        import psutil  # workflow で入れる
-
-        return psutil.Process().memory_info().peak_wset / 2**20
     import resource
 
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
