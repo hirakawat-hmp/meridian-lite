@@ -1,0 +1,10 @@
+[book]
+title = "meridian-lite"
+language = "ja"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+additional-js = ["docs/assets/render.js"]

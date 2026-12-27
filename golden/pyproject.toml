@@ -1,0 +1,9 @@
+[project]
+name = "golden"
+version = "0.0.0"
+description = "本家 Meridian の環境と、正解データの書き出し"
+requires-python = "==3.12.*"
+dependencies = ["google-meridian[schema]==2.3.0"]
+
+[tool.uv]
+package = false
