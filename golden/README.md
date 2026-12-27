@@ -6,6 +6,7 @@
 cd golden
 uv sync
 uv run python export.py roi        # out/roi.npz。ほかに coef、roi_small、coef_small
+uv run python export_media.py      # out/media.npz。Adstock と Hill の端の条件
 uv run python check_golden.py      # 正解データを NumPy だけで検算(4種類の書き出し後)
 uv run python check_install.py     # 差し替えの確認
 uv run python profile_stock.py     # 本家の勾配の時間と回数

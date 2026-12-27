@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["meridian-rs/crates/meridian-core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.101"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

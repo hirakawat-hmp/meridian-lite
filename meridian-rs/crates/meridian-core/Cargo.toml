@@ -1,0 +1,11 @@
+[package]
+name = "meridian-core"
+version = "0.0.0"
+description = "Meridian のモデルの計算。Python のことは知らない"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+ndarray = "0.17"
+ndarray-npy = "0.11"
