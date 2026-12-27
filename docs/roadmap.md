@@ -104,7 +104,7 @@ M6 の結果(2026-12-27、Apple M5 Pro):
 
 ## GitHub Actions での計測
 
-公開リポジトリの標準ランナーは無料で、1ジョブ6時間まで(2026-12-27 に[公式の表](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)で確認)。Linux と Windows は 4 CPU・16 GB、Mac は M1 の 3 CPU・7 GB。M6 の後に作り、手動で動かす。
+公開リポジトリの標準ランナーは無料で、1ジョブ6時間まで(2026-12-27 に[公式の表](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)で確認)。Linux と Windows は 4 CPU・16 GB、Mac は M1 の 3 CPU・7 GB。`.github/workflows/benchmark.yml` で動かす。結果は実行のまとめに表で出る。
 
 | 比べるもの | 本家 | Rust | Blood |
 |---|---|---|---|
