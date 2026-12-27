@@ -1,4 +1,5 @@
 //! 広告の変換。Adstock(幾何減衰)をかけてから Hill をかける。
+//! リーチとフリークエンシーは、順が逆で Hill(フリークエンシー) × リーチ に Adstock をかける。
 
 use std::fmt;
 
@@ -14,6 +15,14 @@ pub struct Media {
     /// Adstock で足し合わせる期間の数
     window: usize,
     padded: Vec<f64>,
+    /// `[チャネル]` Hill を使うか
+    hill: Vec<bool>,
+    /// リーチとフリークエンシーのときの ln(フリークエンシー)。並びは `padded` と同じ。ほかは空
+    log_frequency: Vec<f64>,
+    /// `[チャネル]` ln(フリークエンシー) の最大。リーチとフリークエンシーでなければ空
+    max_log: Vec<f64>,
+    /// ec の微分から、値の定数倍を除いてよいか。[`Self::hill_adstock`] を参照
+    scale_free: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,7 +86,83 @@ impl Media {
                 *v = values[(g * n_media_times + n_media_times - used + k) * n_channels + m];
             }
         }
-        Ok(Self { n_geos, n_times, n_channels, window, padded })
+        let hill = vec![true; n_channels];
+        Ok(Self {
+            n_geos,
+            n_times,
+            n_channels,
+            window,
+            padded,
+            hill,
+            log_frequency: Vec::new(),
+            max_log: Vec::new(),
+            scale_free: false,
+        })
+    }
+
+    /// Hill を使うチャネルを指定する。使わないチャネルは Adstock だけになる。
+    pub fn with_saturation(mut self, hill: &[bool]) -> Result<Self, MediaError> {
+        if hill.len() != self.n_channels {
+            return Err(MediaError::Shape);
+        }
+        self.hill = hill.to_vec();
+        Ok(self)
+    }
+
+    /// リーチとフリークエンシー。配列の並びと `shape` は [`Self::new`] と同じ。
+    /// `hill` が `false` のチャネルは、リーチ × フリークエンシーの Adstock だけになる。
+    pub fn reach_frequency(
+        reach: &[f64],
+        frequency: &[f64],
+        hill: &[bool],
+        shape: [usize; 3],
+        n_times: usize,
+        max_lag: usize,
+    ) -> Result<Self, MediaError> {
+        let mut media = Self::new(reach, shape, n_times, max_lag)?.with_saturation(hill)?;
+        let frequency = Self::new(frequency, shape, n_times, max_lag)?;
+        let row = media.row();
+        let mut log_frequency = vec![0.0; media.padded.len()];
+        let rows = media.padded.chunks_exact_mut(row).zip(log_frequency.chunks_exact_mut(row));
+        for (i, ((x, log), f)) in rows.zip(frequency.padded.chunks_exact(row)).enumerate() {
+            let hill = hill[i / media.n_geos];
+            for ((x, log), &f) in x.iter_mut().zip(log).zip(f) {
+                // フリークエンシーが 0 なら、Hill も 0。対数を取らずに済むよう、リーチを 0 にする
+                if !hill {
+                    *x *= f;
+                } else if f > 0.0 {
+                    *log = f.ln();
+                } else {
+                    *x = 0.0;
+                }
+            }
+        }
+        media.max_log = log_frequency
+            .chunks_exact(media.n_geos * row)
+            .map(|c| c.iter().copied().fold(0.0, f64::max))
+            .collect();
+        media.log_frequency = log_frequency;
+        Ok(media)
+    }
+
+    /// リーチとフリークエンシーか
+    pub fn is_reach_frequency(&self) -> bool {
+        !self.log_frequency.is_empty()
+    }
+
+    /// チャネルごとの、Hill を使うかどうか
+    pub fn saturation(&self) -> &[bool] {
+        &self.hill
+    }
+
+    /// 係数の大きさを別に解く(値を定数倍しても予測が変わらない)モデルで呼ぶ。
+    pub(crate) fn set_scale_free(&mut self) {
+        self.scale_free = true;
+    }
+
+    /// 1地域1チャネル分の、前の期間を付けた長さ
+    pub(crate) fn row(&self) -> usize {
+        self.window - 1 + self.n_times
     }
 
     /// 地域、KPI の期間、チャネルの数。
@@ -93,38 +178,162 @@ impl Media {
     /// Adstock と Hill をかけた値 `h` と、その α での微分 `dh` を、`[チャネル][地域][時間]` の順で書く。
     ///
     /// # Panics
-    /// `params` の数や、出力の長さが合わないとき。
+    /// リーチとフリークエンシーのとき。`params` の数や、出力の長さが合わないとき。
     pub fn adstock_hill(&self, params: &[ChannelParams], h: &mut [f64], dh: &mut [f64]) {
+        assert!(!self.is_reach_frequency());
         assert_eq!(params.len(), self.n_channels);
         assert_eq!(h.len(), self.output_len());
         assert_eq!(dh.len(), self.output_len());
-        let row = self.window - 1 + self.n_times;
-        for (i, x) in self.padded.chunks_exact(row).enumerate() {
+        for (i, x) in self.padded.chunks_exact(self.row()).enumerate() {
             let range = i * self.n_times..(i + 1) * self.n_times;
-            let p = &params[i / self.n_geos];
-            channel(x, self.window, p, &mut h[range.clone()], &mut dh[range]);
+            let m = i / self.n_geos;
+            channel(
+                x,
+                self.window,
+                &params[m],
+                self.hill[m],
+                &mut h[range.clone()],
+                &mut dh[range],
+            );
+        }
+    }
+
+    /// リーチとフリークエンシー版の [`Self::adstock_hill`]。
+    /// `d` は、α、ec、傾きでの微分。`scratch` は作業用で、長さは何でもよい。
+    ///
+    /// [`Model`](crate::Model) の中で、係数の大きさを別に解くチャネルは、ec がどのフリークエンシーより
+    /// 大きい間、ec の微分として `微分 + 傾き / ec × h` を書く。定数倍の項は勾配で打ち消し合うので、
+    /// 先に除くと桁落ちしない。
+    ///
+    /// # Panics
+    /// リーチとフリークエンシーでないとき。`params` の数や、出力の長さが合わないとき。
+    pub fn hill_adstock(
+        &self,
+        params: &[ChannelParams],
+        h: &mut [f64],
+        d: [&mut [f64]; 3],
+        scratch: &mut Vec<f64>,
+    ) {
+        assert!(self.is_reach_frequency());
+        assert_eq!(params.len(), self.n_channels);
+        let [dalpha, dec, dslope] = d;
+        for out in [&*h, &*dalpha, &*dec, &*dslope] {
+            assert_eq!(out.len(), self.output_len());
+        }
+        let row = self.row();
+        scratch.resize(3 * row, 0.0);
+        let (q, rest) = scratch.split_at_mut(row);
+        let (qp, qpl) = rest.split_at_mut(row);
+        let rows = self.padded.chunks_exact(row).zip(self.log_frequency.chunks_exact(row));
+        for (i, (x, log)) in rows.enumerate() {
+            let range = i * self.n_times..(i + 1) * self.n_times;
+            let m = i / self.n_geos;
+            let p = &params[m];
+            let decay = Decay::new(self.window, p.alpha);
+            let (h, dalpha) = (&mut h[range.clone()], &mut dalpha[range.clone()]);
+            let (dec, dslope) = (&mut dec[range.clone()], &mut dslope[range]);
+            if !self.hill[m] {
+                decay.run(x, h, Some(dalpha));
+                dec.fill(0.0);
+                dslope.fill(0.0);
+                continue;
+            }
+            // Hill の値 σ(u)、u = 傾き × (ln f - ln ec) に、リーチを掛けた列と、その微分のもと
+            let log_ec = p.ec.ln();
+            let one = if self.scale_free && log_ec > self.max_log[m] { 0.0 } else { 1.0 };
+            for k in 0..row {
+                let l = log[k] - log_ec;
+                let s = 1.0 / (1.0 + (-p.slope * l).exp());
+                q[k] = x[k] * s;
+                qp[k] = q[k] * (one - s);
+                qpl[k] = q[k] * (1.0 - s) * l;
+            }
+            decay.run(q, h, Some(dalpha));
+            decay.run(qp, dec, None);
+            decay.run(qpl, dslope, None);
+            dec.iter_mut().for_each(|v| *v *= -p.slope / p.ec);
         }
     }
 }
 
 pub(crate) const LANES: usize = 8;
 
-/// 1地域1チャネル分。
-fn channel(x: &[f64], window: usize, p: &ChannelParams, h: &mut [f64], dh: &mut [f64]) {
-    // ホーナー法で Σ α^l と、その微分を求める。
-    let (mut norm, mut dnorm) = (0.0, 0.0);
-    for _ in 0..window {
-        dnorm = dnorm * p.alpha + norm;
-        norm = norm * p.alpha + 1.0;
+/// 1地域1チャネル分の Adstock。
+struct Decay {
+    window: usize,
+    alpha: f64,
+    inv: f64,
+    ratio: f64,
+}
+
+impl Decay {
+    fn new(window: usize, alpha: f64) -> Self {
+        // ホーナー法で Σ α^l と、その微分を求める。
+        let (mut norm, mut dnorm) = (0.0, 0.0);
+        for _ in 0..window {
+            dnorm = dnorm * alpha + norm;
+            norm = norm * alpha + 1.0;
+        }
+        Self { window, alpha, inv: 1.0 / norm, ratio: dnorm / norm }
     }
-    let c = Curve {
-        window,
-        alpha: p.alpha,
-        inv: 1.0 / norm,
-        ratio: dnorm / norm,
-        slope: p.slope,
-        ec: if p.slope == 1.0 { p.ec } else { p.ec.powf(p.slope) },
-    };
+
+    /// 連続する N 時点の、加重平均と、その α での微分。`D` が `false` なら、微分は求めない。
+    #[inline(always)]
+    fn block<const N: usize, const D: bool>(&self, x: &[f64]) -> ([f64; N], [f64; N]) {
+        let (mut a, mut da) = ([0.0; N], [0.0; N]);
+        // 一番古い期間から順に足す
+        for x in x[..self.window + N - 1].windows(N) {
+            for k in 0..N {
+                if D {
+                    da[k] = da[k] * self.alpha + a[k];
+                }
+                a[k] = a[k] * self.alpha + x[k];
+            }
+        }
+        for k in 0..N {
+            a[k] *= self.inv;
+            da[k] = da[k] * self.inv - self.ratio * a[k];
+        }
+        (a, da)
+    }
+
+    /// Adstock だけをかける。`da` は、α での微分が要るときだけ渡す。
+    fn run(&self, x: &[f64], a: &mut [f64], da: Option<&mut [f64]>) {
+        match da {
+            Some(da) => self.run_into::<true>(x, a, da),
+            None => self.run_into::<false>(x, a, &mut []),
+        }
+    }
+
+    #[inline(always)]
+    fn run_into<const D: bool>(&self, x: &[f64], a: &mut [f64], da: &mut [f64]) {
+        let (blocks, rest) = a.as_chunks_mut::<LANES>();
+        let done = blocks.len() * LANES;
+        for (i, out) in blocks.iter_mut().enumerate() {
+            let (value, d) = self.block::<LANES, D>(&x[i * LANES..]);
+            *out = value;
+            if D {
+                da[i * LANES..][..LANES].copy_from_slice(&d);
+            }
+        }
+        for (i, out) in rest.iter_mut().enumerate() {
+            let ([value], [d]) = self.block::<1, D>(&x[done + i..]);
+            *out = value;
+            if D {
+                da[done + i] = d;
+            }
+        }
+    }
+}
+
+/// 1地域1チャネル分の Adstock と Hill。
+fn channel(x: &[f64], window: usize, p: &ChannelParams, hill: bool, h: &mut [f64], dh: &mut [f64]) {
+    let decay = Decay::new(window, p.alpha);
+    if !hill {
+        return decay.run(x, h, Some(dh));
+    }
+    let c =
+        Curve { decay, slope: p.slope, ec: if p.slope == 1.0 { p.ec } else { p.ec.powf(p.slope) } };
     let (blocks, rest) = h.as_chunks_mut::<LANES>();
     let (dblocks, drest) = dh.as_chunks_mut::<LANES>();
     let done = blocks.len() * LANES;
@@ -137,10 +346,7 @@ fn channel(x: &[f64], window: usize, p: &ChannelParams, h: &mut [f64], dh: &mut 
 }
 
 struct Curve {
-    window: usize,
-    alpha: f64,
-    inv: f64,
-    ratio: f64,
+    decay: Decay,
     slope: f64,
     ec: f64,
 }
@@ -149,18 +355,7 @@ impl Curve {
     /// 連続する N 時点をまとめて計算する。
     #[inline(always)]
     fn block<const N: usize>(&self, x: &[f64], h: &mut [f64; N], dh: &mut [f64; N]) {
-        let (mut a, mut da) = ([0.0; N], [0.0; N]);
-        // 一番古い期間から順に足す
-        for x in x[..self.window + N - 1].windows(N) {
-            for k in 0..N {
-                da[k] = da[k] * self.alpha + a[k];
-                a[k] = a[k] * self.alpha + x[k];
-            }
-        }
-        for k in 0..N {
-            a[k] *= self.inv;
-            da[k] = da[k] * self.inv - self.ratio * a[k];
-        }
+        let (a, da) = self.decay.block::<N, true>(x);
         if self.slope == 1.0 {
             // 既定の傾き。重いべき乗を省く。
             for k in 0..N {

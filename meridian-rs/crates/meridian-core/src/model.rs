@@ -8,22 +8,43 @@ use crate::{ChannelParams, Media, Prior, media::LANES};
 pub struct Inputs<'a> {
     /// `[地域][時間]`
     pub kpi: &'a [f64],
-    pub media: Media,
+    /// 広告、リーチとフリークエンシー、オーガニックの広告、同じく RF の順。ない種類は入れない。
+    pub treatments: Vec<Treatment<'a>>,
     /// `[地域][時間][統制変数]`
     pub controls: &'a [f64],
+    /// 広告以外の施策
+    pub non_media: Option<NonMedia<'a>>,
     /// `[ノット][時間]`
     pub knot_weights: &'a [f64],
     pub baseline_geo: usize,
-    /// ROI に事前分布を置くとき。`None` なら係数に置く。
-    pub roi: Option<Roi<'a>>,
+    /// `[地域][時間]` スケーリング後の KPI 1 あたりの売上。ROI か貢献度に事前分布を置くときに要る
+    pub outcome_per_kpi: Option<&'a [f64]>,
     pub priors: Priors,
 }
 
-pub struct Roi<'a> {
-    /// `[チャネル]` 費用の合計
-    pub cost: &'a [f64],
-    /// `[地域][時間]` スケーリング後の KPI 1 あたりの売上
-    pub outcome_per_kpi: &'a [f64],
+/// 広告の種類1つ分。事前分布はチャネルごと。
+pub struct Treatment<'a> {
+    pub media: Media,
+    /// `[チャネル]` ROI か貢献度に事前分布を置くときの、掛けると増分の合計になる量
+    /// (ROI なら費用の合計、貢献度なら成果の合計)。`None` なら係数に置く。
+    pub total: Option<&'a [f64]>,
+    pub alpha: Vec<Prior>,
+    pub ec: Vec<Prior>,
+    pub eta: Vec<Prior>,
+    /// リーチとフリークエンシー以外で Hill を使うチャネルは、`Fixed` だけに対応
+    pub slope: Vec<Prior>,
+    /// ROI、貢献度、または係数 β
+    pub effect: Vec<Prior>,
+}
+
+pub struct NonMedia<'a> {
+    /// `[地域][時間][施策]` 標準化した値
+    pub values: &'a [f64],
+    /// 貢献度に事前分布を置くときの (`[施策]` 標準化した基準の値, 成果の合計)。`None` なら係数に置く
+    pub contribution: Option<(&'a [f64], f64)>,
+    /// 貢献度、または係数 γ
+    pub effect: Vec<Prior>,
+    pub xi: Vec<Prior>,
 }
 
 /// `sigma` 以外は要素ごとに指定する。`tau` は基準の地域を除く。
@@ -31,13 +52,6 @@ pub struct Priors {
     pub knots: Vec<Prior>,
     pub sigma: Prior,
     pub tau: Vec<Prior>,
-    pub alpha: Vec<Prior>,
-    pub ec: Vec<Prior>,
-    pub eta: Vec<Prior>,
-    /// `Fixed` だけに対応
-    pub slope: Vec<Prior>,
-    /// ROI、または係数 β
-    pub effect: Vec<Prior>,
     pub gamma: Vec<Prior>,
     pub xi: Vec<Prior>,
 }
@@ -69,30 +83,57 @@ struct Layout {
     knots: Range<usize>,
     sigma: usize,
     tau: usize,
+}
+
+/// 広告の1チャネル分。全種類を通した番号で並べる。
+struct Channel {
     alpha: usize,
     ec: usize,
     eta: usize,
     slope: usize,
-    z: usize,
     effect: usize,
-    gamma: usize,
+    /// 地域 g の z は `z + g * stride`
+    z: usize,
+    stride: usize,
+    total: Option<f64>,
+    hill: bool,
+    /// リーチとフリークエンシーの中での番号
+    rf: Option<usize>,
+}
+
+/// 統制変数か、広告以外の施策の1つ分。地域の係数は `平均 + ξ z` で、平均は `effect` か、そこから解く。
+struct Linear {
+    effect: usize,
     xi: usize,
-    gamma_z: usize,
+    z: usize,
+    stride: usize,
+    solve: Option<Solve>,
+}
+
+/// 貢献度から平均を解くための定数
+struct Solve {
+    /// 成果の合計
+    total: f64,
+    /// `[地域]` 係数 1 あたりの増分
+    per_geo: Vec<f64>,
+    sum: f64,
 }
 
 pub struct Model {
     kpi: Vec<f64>,
-    media: Media,
-    /// `[統制変数][地域][時間]`
-    controls: Vec<f64>,
-    n_controls: usize,
+    media: Vec<Media>,
+    channels: Vec<Channel>,
+    /// `[統制変数と施策][地域][時間]`
+    data: Vec<f64>,
+    linear: Vec<Linear>,
     /// 時点ごとの (ノット k, k の重み, k+1 の重み)
     knots: Vec<(usize, f64, f64)>,
     baseline_geo: usize,
-    /// (費用の合計の対数, KPI 1 あたりの売上)
-    roi: Option<(Vec<f64>, Vec<f64>)>,
+    /// `[地域][時間]`。ROI も貢献度もなければ空
+    outcome: Vec<f64>,
     priors: Vec<Prior>,
     at: Layout,
+    dims: [usize; 2],
     dim: usize,
     constant: f64,
 }
@@ -102,15 +143,24 @@ pub struct Workspace {
     values: Vec<f64>,
     dvalues: Vec<f64>,
     adjoint: Vec<f64>,
-    channels: Vec<ChannelParams>,
+    params: Vec<ChannelParams>,
+    /// `[チャネル][地域][時間]` 変換後の値と、その α での微分
     h: Vec<f64>,
     dh: Vec<f64>,
+    /// `[RF のチャネル][地域][時間]` ec と傾きでの微分
+    dec: Vec<f64>,
+    dslope: Vec<f64>,
+    scratch: Vec<f64>,
     /// `[チャネル][地域]` 広告の係数
     beta: Vec<f64>,
-    /// `[チャネル][地域]` 増分の合計に占める各地域の割合
-    via_roi: Vec<f64>,
-    /// `[チャネル]` 増分の合計の対数の、(α, ec, η) での微分。ec は -傾き/ec を掛ける前
-    roi_terms: Vec<[f64; 3]>,
+    /// `[チャネル][地域]` 平均の z での微分
+    mean_dz: Vec<f64>,
+    /// `[チャネル]` 平均の (effect, η, α, ec, 傾き) での微分
+    mean_d: Vec<[f64; 5]>,
+    /// `[チャネル]` 平均への勾配
+    mean_adjoint: Vec<f64>,
+    /// `[統制変数と施策]` 係数の平均
+    linear_mean: Vec<f64>,
     mu: Vec<f64>,
     dmu: Vec<f64>,
     residual: Vec<f64>,
@@ -118,13 +168,15 @@ pub struct Workspace {
 
 impl Model {
     pub fn new(inputs: Inputs) -> Result<Self, ModelError> {
-        let [n_geos, n_times, n_channels] = inputs.media.dims();
-        let cells = n_geos * n_times;
         let p = inputs.priors;
         let shape = |ok: bool, name| if ok { Ok(()) } else { Err(ModelError::Shape(name)) };
-        let finite = |v: &[f64], name| {
-            if v.iter().all(|v| v.is_finite()) { Ok(()) } else { Err(ModelError::Value(name)) }
-        };
+        let require = |ok: bool, name| if ok { Ok(()) } else { Err(ModelError::Value(name)) };
+        let finite = |v: &[f64], name| require(v.iter().all(|v| v.is_finite()), name);
+        let dims = inputs.treatments.first().ok_or(ModelError::Shape("treatments"))?.media.dims();
+        let [n_geos, n_times, _] = dims;
+        let cells = n_geos * n_times;
+        // 全国モデル(地域が1つ)では、地域の係数は正規分布。本家と同じ
+        let normal = n_geos == 1;
         let n_controls = p.gamma.len();
         shape(inputs.kpi.len() == cells, "kpi")?;
         shape(inputs.controls.len() == cells * n_controls, "controls")?;
@@ -135,41 +187,15 @@ impl Model {
         shape(inputs.baseline_geo < n_geos, "baseline_geo")?;
         shape(p.tau.len() == n_geos - 1, "tau")?;
         shape(p.xi.len() == n_controls, "xi")?;
-        for (v, name) in [
-            (&p.alpha, "alpha"),
-            (&p.ec, "ec"),
-            (&p.eta, "eta"),
-            (&p.slope, "slope"),
-            (&p.effect, "effect"),
-        ] {
-            shape(v.len() == n_channels, name)?;
-        }
         finite(inputs.kpi, "kpi")?;
         finite(inputs.controls, "controls")?;
-        let require = |ok: bool, name| if ok { Ok(()) } else { Err(ModelError::Value(name)) };
         require(p.sigma.is_positive(), "sigma")?;
-        require(p.ec.iter().all(Prior::is_positive), "ec")?;
-        require(p.slope.iter().all(|s| matches!(s, Prior::Fixed(v) if *v > 0.0)), "slope")?;
-        require(
-            p.alpha.iter().all(|a| match *a {
-                Prior::Uniform { low, high } | Prior::TruncatedNormal { low, high, .. } => {
-                    low >= 0.0 && high <= 1.0
-                }
-                Prior::Fixed(v) => (0.0..=1.0).contains(&v),
-                _ => false,
-            }),
-            "alpha",
-        )?;
-        let roi = match inputs.roi {
-            None => None,
-            Some(roi) => {
-                shape(roi.cost.len() == n_channels, "cost")?;
-                shape(roi.outcome_per_kpi.len() == cells, "outcome_per_kpi")?;
-                finite(roi.cost, "cost")?;
-                finite(roi.outcome_per_kpi, "outcome_per_kpi")?;
-                require(roi.cost.iter().all(|v| *v > 0.0), "cost")?;
-                require(p.effect.iter().all(Prior::is_positive), "effect")?;
-                Some((roi.cost.iter().map(|v| v.ln()).collect(), roi.outcome_per_kpi.to_vec()))
+        let outcome = match inputs.outcome_per_kpi {
+            None => Vec::new(),
+            Some(outcome) => {
+                shape(outcome.len() == cells, "outcome_per_kpi")?;
+                finite(outcome, "outcome_per_kpi")?;
+                outcome.to_vec()
             }
         };
         let knots = interpolation(inputs.knot_weights, p.knots.len(), n_times)?;
@@ -183,37 +209,142 @@ impl Model {
         let standard = |n| vec![Prior::Normal { loc: 0.0, scale: 1.0 }; n];
         let n_knots = p.knots.len();
         add(p.knots);
-        let at = Layout {
-            knots: 0..n_knots,
-            sigma: add(vec![p.sigma]),
-            tau: add(p.tau),
-            alpha: add(p.alpha),
-            ec: add(p.ec),
-            eta: add(p.eta),
-            slope: add(p.slope),
-            z: add(standard(n_geos * n_channels)),
-            effect: add(p.effect),
-            gamma: add(p.gamma),
-            xi: add(p.xi),
-            gamma_z: add(standard(n_geos * n_controls)),
+        let at = Layout { knots: 0..n_knots, sigma: add(vec![p.sigma]), tau: add(p.tau) };
+
+        let mut media = Vec::new();
+        let mut channels = Vec::new();
+        let mut n_rf = 0;
+        for mut t in inputs.treatments {
+            let [g, times, n_channels] = t.media.dims();
+            shape([g, times] == [n_geos, n_times], "media")?;
+            // 対数正規で総量から解くと、係数の大きさは h の定数倍を打ち消す
+            if !normal && t.total.is_some() {
+                t.media.set_scale_free();
+            }
+            for (v, name) in [
+                (&t.alpha, "alpha"),
+                (&t.ec, "ec"),
+                (&t.eta, "eta"),
+                (&t.slope, "slope"),
+                (&t.effect, "effect"),
+            ] {
+                shape(v.len() == n_channels, name)?;
+            }
+            let rf = t.media.is_reach_frequency();
+            let hill = t.media.saturation();
+            require(t.ec.iter().all(Prior::is_positive), "ec")?;
+            require(
+                t.slope.iter().zip(hill).all(|(s, &hill)| match s {
+                    _ if !hill => true,
+                    Prior::Fixed(v) => *v > 0.0,
+                    s => rf && s.is_positive(),
+                }),
+                "slope",
+            )?;
+            require(
+                t.alpha.iter().all(|a| match *a {
+                    Prior::Uniform { low, high } | Prior::TruncatedNormal { low, high, .. } => {
+                        low >= 0.0 && high <= 1.0
+                    }
+                    Prior::Beta { .. } => true,
+                    Prior::Fixed(v) => (0.0..=1.0).contains(&v),
+                    _ => false,
+                }),
+                "alpha",
+            )?;
+            if let Some(total) = t.total {
+                shape(total.len() == n_channels, "total")?;
+                shape(!outcome.is_empty(), "outcome_per_kpi")?;
+                finite(total, "total")?;
+                require(total.iter().all(|v| *v > 0.0), "total")?;
+                // 対数正規のときは、増分の対数を取る
+                require(normal || t.effect.iter().all(Prior::is_positive), "effect")?;
+            }
+            let start = [t.alpha, t.ec, t.eta, t.slope].map(&mut add);
+            let z = add(standard(n_geos * n_channels));
+            let effect = add(t.effect);
+            for m in 0..n_channels {
+                let [alpha, ec, eta, slope] = start.map(|s| s + m);
+                channels.push(Channel {
+                    alpha,
+                    ec,
+                    eta,
+                    slope,
+                    effect: effect + m,
+                    z: z + m,
+                    stride: n_channels,
+                    total: t.total.map(|v| v[m]),
+                    hill: hill[m],
+                    rf: rf.then_some(n_rf + m),
+                });
+            }
+            n_rf += if rf { n_channels } else { 0 };
+            media.push(t.media);
+        }
+
+        // `[地域][時間][列]` を `[列][地域][時間]` に並べ替える
+        let columns = |v: &[f64], n: usize| -> Vec<f64> {
+            (0..n).flat_map(|c| v.iter().skip(c).step_by(n).copied()).collect()
         };
+        let mut data = columns(inputs.controls, n_controls);
+        let mut linear = Vec::new();
+        let gamma = add(p.gamma);
+        let xi = add(p.xi);
+        let z = add(standard(n_geos * n_controls));
+        linear.extend((0..n_controls).map(|c| Linear {
+            effect: gamma + c,
+            xi: xi + c,
+            z: z + c,
+            stride: n_controls,
+            solve: None,
+        }));
+        if let Some(t) = inputs.non_media {
+            let n = t.effect.len();
+            shape(t.xi.len() == n, "xi_n")?;
+            shape(t.values.len() == cells * n, "non_media")?;
+            finite(t.values, "non_media")?;
+            let values = columns(t.values, n);
+            let xi = add(t.xi);
+            let z = add(standard(n_geos * n));
+            let effect = add(t.effect);
+            for (c, values) in values.chunks_exact(cells).enumerate() {
+                let solve = match t.contribution {
+                    None => None,
+                    Some((baseline, total)) => {
+                        shape(baseline.len() == n, "baseline")?;
+                        shape(!outcome.is_empty(), "outcome_per_kpi")?;
+                        finite(baseline, "baseline")?;
+                        finite(&[total], "total")?;
+                        let per_geo: Vec<f64> = values
+                            .chunks_exact(n_times)
+                            .zip(outcome.chunks_exact(n_times))
+                            .map(|(x, w)| x.iter().zip(w).map(|(x, w)| w * (x - baseline[c])).sum())
+                            .collect();
+                        let sum: f64 = per_geo.iter().sum();
+                        require(sum != 0.0, "non_media")?;
+                        Some(Solve { total, per_geo, sum })
+                    }
+                };
+                linear.push(Linear { effect: effect + c, xi: xi + c, z: z + c, stride: n, solve });
+            }
+            data.extend(values);
+        }
         require(priors.iter().all(Prior::is_valid), "priors")?;
-        let controls = (0..n_controls)
-            .flat_map(|c| inputs.controls.iter().skip(c).step_by(n_controls).copied())
-            .collect();
         Ok(Self {
             kpi: inputs.kpi.to_vec(),
-            media: inputs.media,
-            controls,
-            n_controls,
+            media,
+            channels,
+            data,
+            linear,
             knots,
             baseline_geo: inputs.baseline_geo,
-            roi,
+            outcome,
             dim: priors.iter().filter(|p| !matches!(p, Prior::Fixed(_))).count(),
             constant: priors.iter().map(Prior::constant).sum::<f64>()
                 - 0.5 * cells as f64 * (2.0 * PI).ln(),
             priors,
             at,
+            dims: [n_geos, n_times],
         })
     }
 
@@ -239,18 +370,26 @@ impl Model {
     }
 
     pub fn workspace(&self) -> Workspace {
-        let [n_geos, n_times, n_channels] = self.media.dims();
+        let [n_geos, n_times] = self.dims;
+        let n_channels = self.channels.len();
+        let n_rf = self.channels.iter().filter(|c| c.rf.is_some()).count();
         let zeros = |n| vec![0.0; n];
+        let series = n_channels * n_geos * n_times;
         Workspace {
             values: zeros(self.priors.len()),
             dvalues: zeros(self.priors.len()),
             adjoint: zeros(self.priors.len()),
-            channels: Vec::with_capacity(n_channels),
-            h: zeros(self.media.output_len()),
-            dh: zeros(self.media.output_len()),
-            beta: zeros(n_geos * n_channels),
-            via_roi: zeros(n_geos * n_channels),
-            roi_terms: vec![[0.0; 3]; n_channels],
+            params: Vec::with_capacity(n_channels),
+            h: zeros(series),
+            dh: zeros(series),
+            dec: zeros(n_rf * n_geos * n_times),
+            dslope: zeros(n_rf * n_geos * n_times),
+            scratch: Vec::new(),
+            beta: zeros(n_channels * n_geos),
+            mean_dz: zeros(n_channels * n_geos),
+            mean_d: vec![[0.0; 5]; n_channels],
+            mean_adjoint: zeros(n_channels),
+            linear_mean: zeros(self.linear.len()),
             mu: zeros(n_times),
             dmu: zeros(n_times),
             residual: zeros(n_times),
@@ -264,7 +403,9 @@ impl Model {
     pub fn logp_and_grad(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64]) -> f64 {
         assert_eq!(x.len(), self.dim);
         assert_eq!(grad.len(), self.dim);
-        let [n_geos, n_times, n_channels] = self.media.dims();
+        let [n_geos, n_times] = self.dims;
+        let cells = n_geos * n_times;
+        let normal = n_geos == 1;
         let at = &self.at;
 
         let mut logp = self.constant;
@@ -285,51 +426,129 @@ impl Model {
         let adjoint = &mut ws.adjoint;
         adjoint.fill(0.0);
 
-        ws.channels.clear();
-        ws.channels.extend((0..n_channels).map(|m| ChannelParams {
-            alpha: v[at.alpha + m],
-            ec: v[at.ec + m],
-            slope: v[at.slope + m],
+        // 広告の変換
+        ws.params.clear();
+        ws.params.extend(self.channels.iter().map(|c| ChannelParams {
+            alpha: v[c.alpha],
+            ec: v[c.ec],
+            slope: v[c.slope],
         }));
-        self.media.adstock_hill(&ws.channels, &mut ws.h, &mut ws.dh);
-        let series = |g: usize| g * n_times..(g + 1) * n_times;
-        let dh_dec = |m: usize| -ws.channels[m].slope / ws.channels[m].ec;
-
-        // 地域ごとの係数。ROI のときは、その ROI になる平均を逆算する。
-        ws.roi_terms.fill([0.0; 3]);
-        for m in 0..n_channels {
-            let z = |g: usize| v[at.z + g * n_channels + m];
-            let beta = &mut ws.beta[m * n_geos..][..n_geos];
-            let effect = v[at.effect + m];
-            for (g, beta) in beta.iter_mut().enumerate() {
-                *beta = (v[at.eta + m] * z(g)).exp();
-            }
-            let mean = if let Some((log_cost, outcome)) = &self.roi {
-                let via_roi = &mut ws.via_roi[m * n_geos..][..n_geos];
-                let (mut total, mut terms) = (0.0, [0.0; 3]);
-                for (g, (beta, via)) in beta.iter().zip(&mut *via_roi).enumerate() {
-                    let cells = series(m * n_geos + g);
-                    let [h, dh, hh] =
-                        dots(&outcome[series(g)], &ws.h[cells.clone()], &ws.dh[cells]);
-                    *via = h * beta;
-                    total += *via;
-                    terms[0] += dh * beta;
-                    terms[1] += (h - hh) * beta;
-                    terms[2] += *via * z(g);
-                }
-                via_roi.iter_mut().for_each(|w| *w /= total);
-                ws.roi_terms[m] = terms.map(|t| t / total);
-                (effect.ln() + log_cost[m] - total.ln()).exp()
+        let (mut first, mut first_rf) = (0, 0);
+        for media in &self.media {
+            let n = media.dims()[2];
+            let params = &ws.params[first..first + n];
+            let range = first * cells..(first + n) * cells;
+            let (h, dh) = (&mut ws.h[range.clone()], &mut ws.dh[range]);
+            if media.is_reach_frequency() {
+                let rf = first_rf * cells..(first_rf + n) * cells;
+                let d = [dh, &mut ws.dec[rf.clone()], &mut ws.dslope[rf]];
+                media.hill_adstock(params, h, d, &mut ws.scratch);
+                first_rf += n;
             } else {
-                effect.exp()
+                media.adstock_hill(params, h, dh);
+            }
+            first += n;
+        }
+        let series = |g: usize| g * n_times..(g + 1) * n_times;
+
+        // Σ w × (h、h の α、ec、傾きでの微分)
+        let moments = |j: usize, g: usize, w: &[f64]| -> [f64; 4] {
+            let c = &self.channels[j];
+            let range = (j * n_geos + g) * n_times..(j * n_geos + g + 1) * n_times;
+            let [h, dh, hh] = dots(w, &ws.h[range.clone()], &ws.dh[range]);
+            match c.rf {
+                Some(k) => {
+                    let range = (k * n_geos + g) * n_times..(k * n_geos + g + 1) * n_times;
+                    [h, dh, dot(w, &ws.dec[range.clone()]), dot(w, &ws.dslope[range])]
+                }
+                None => {
+                    // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
+                    let factor = if c.hill { -v[c.slope] / v[c.ec] } else { 0.0 };
+                    [h, dh, factor * (h - hh), 0.0]
+                }
+            }
+        };
+
+        // 地域ごとの係数。ROI と貢献度のときは、その値になる平均を逆算する。
+        // 係数は、正規なら 平均 + η z、対数正規なら exp(平均 + η z)。
+        for (j, c) in self.channels.iter().enumerate() {
+            let z = |g: usize| v[c.z + g * c.stride];
+            let (eta, effect) = (v[c.eta], v[c.effect]);
+            let beta = &mut ws.beta[j * n_geos..][..n_geos];
+            let mean_dz = &mut ws.mean_dz[j * n_geos..][..n_geos];
+            for (g, beta) in beta.iter_mut().enumerate() {
+                *beta = if normal { eta * z(g) } else { (eta * z(g)).exp() };
+            }
+            let mean = match c.total {
+                None => {
+                    mean_dz.fill(0.0);
+                    ws.mean_d[j] = [1.0, 0.0, 0.0, 0.0, 0.0];
+                    effect
+                }
+                Some(total) if normal => {
+                    // 平均 = (増分の合計 - η Σ M z) / Σ M
+                    let (mut sum, mut sum_z) = (0.0, 0.0);
+                    for (g, m) in mean_dz.iter_mut().enumerate() {
+                        *m = moments(j, g, &self.outcome[series(g)])[0];
+                        sum += *m;
+                        sum_z += *m * z(g);
+                    }
+                    let mean = (effect * total - eta * sum_z) / sum;
+                    mean_dz.iter_mut().for_each(|m| *m *= -eta / sum);
+                    // 全国モデルだけなので、地域はもう一度回っても軽い
+                    let mut theta = [0.0; 3];
+                    for (g, beta) in beta.iter().enumerate() {
+                        let [_, a, e, s] = moments(j, g, &self.outcome[series(g)]);
+                        for (t, d) in theta.iter_mut().zip([a, e, s]) {
+                            *t -= d * (mean + beta) / sum;
+                        }
+                    }
+                    let [a, e, s] = theta;
+                    ws.mean_d[j] = [total / sum, -sum_z / sum, a, e, s];
+                    mean
+                }
+                Some(total) => {
+                    // 平均 = ln(増分の合計) - ln Σ M exp(η z)
+                    let (mut sum, mut sum_z, mut theta) = (0.0, 0.0, [0.0; 3]);
+                    for (g, (beta, via)) in beta.iter().zip(&mut *mean_dz).enumerate() {
+                        let [h, a, e, s] = moments(j, g, &self.outcome[series(g)]);
+                        *via = h * beta;
+                        sum += *via;
+                        sum_z += *via * z(g);
+                        theta[0] += a * beta;
+                        theta[1] += e * beta;
+                        theta[2] += s * beta;
+                    }
+                    mean_dz.iter_mut().for_each(|via| *via *= -eta / sum);
+                    let [a, e, s] = theta.map(|t| -t / sum);
+                    ws.mean_d[j] = [1.0 / effect, -sum_z / sum, a, e, s];
+                    effect.ln() + total.ln() - sum.ln()
+                }
             };
-            beta.iter_mut().for_each(|b| *b *= mean);
+            if normal {
+                beta.iter_mut().for_each(|b| *b += mean);
+            } else {
+                let mean = mean.exp();
+                beta.iter_mut().for_each(|b| *b *= mean);
+            }
+        }
+
+        for (mean, l) in ws.linear_mean.iter_mut().zip(&self.linear) {
+            *mean = match &l.solve {
+                None => v[l.effect],
+                Some(s) => {
+                    let sum_z: f64 =
+                        s.per_geo.iter().enumerate().map(|(g, m)| m * v[l.z + g * l.stride]).sum();
+                    (v[l.effect] * s.total - v[l.xi] * sum_z) / s.sum
+                }
+            };
         }
 
         for (mu, &(k, w0, w1)) in ws.mu.iter_mut().zip(&self.knots) {
             *mu = w0 * v[k] + if w1 != 0.0 { w1 * v[k + 1] } else { 0.0 };
         }
         ws.dmu.fill(0.0);
+        ws.mean_adjoint.fill(0.0);
 
         let sigma = v[at.sigma];
         let precision = 1.0 / (sigma * sigma);
@@ -342,13 +561,13 @@ impl Model {
             for ((r, y), mu) in r.iter_mut().zip(&self.kpi[series(g)]).zip(&ws.mu) {
                 *r = y - tau - mu;
             }
-            for m in 0..n_channels {
-                subtract(r, ws.beta[m * n_geos + g], &ws.h[series(m * n_geos + g)]);
+            for j in 0..self.channels.len() {
+                let i = (j * n_geos + g) * n_times;
+                subtract(r, ws.beta[j * n_geos + g], &ws.h[i..i + n_times]);
             }
-            for c in 0..self.n_controls {
-                let gamma =
-                    v[at.gamma + c] + v[at.xi + c] * v[at.gamma_z + g * self.n_controls + c];
-                subtract(r, gamma, &self.controls[series(c * n_geos + g)]);
+            let data = |i: usize| &self.data[(i * n_geos + g) * n_times..][..n_times];
+            for (i, (l, mean)) in self.linear.iter().zip(&ws.linear_mean).enumerate() {
+                subtract(r, mean + v[l.xi] * v[l.z + g * l.stride], data(i));
             }
 
             // ここから逆向き。r / σ² が、予測値への勾配。
@@ -358,46 +577,73 @@ impl Model {
                 adjoint[i] = sum * precision;
             }
             ws.dmu.iter_mut().zip(&*r).for_each(|(d, r)| *d += r);
-            for m in 0..n_channels {
-                let cells = series(m * n_geos + g);
-                let [h, dh, hh] = dots(r, &ws.h[cells.clone()], &ws.dh[cells]);
-                let beta = ws.beta[m * n_geos + g] * precision;
-                let z = at.z + g * n_channels + m;
-                adjoint[at.effect + m] += h * beta; // いったん平均への勾配をためる
-                adjoint[at.alpha + m] += dh * beta;
-                adjoint[at.ec + m] += (h - hh) * beta;
-                adjoint[at.eta + m] += h * beta * v[z];
-                adjoint[z] = h * beta;
+            for (j, c) in self.channels.iter().enumerate() {
+                let [h, a, e, s] = moments(j, g, r);
+                let beta = ws.beta[j * n_geos + g] * precision;
+                // 平均(対数正規なら係数の対数の平均)への勾配
+                let d = h * if normal { precision } else { beta };
+                ws.mean_adjoint[j] += d;
+                adjoint[c.alpha] += a * beta;
+                adjoint[c.ec] += e * beta;
+                adjoint[c.slope] += s * beta;
+                let z = c.z + g * c.stride;
+                adjoint[c.eta] += d * v[z];
+                adjoint[z] = d;
             }
-            for c in 0..self.n_controls {
-                let d = dot(r, &self.controls[series(c * n_geos + g)]) * precision;
-                let z = at.gamma_z + g * self.n_controls + c;
-                adjoint[at.gamma + c] += d;
-                adjoint[at.xi + c] += d * v[z];
-                adjoint[z] = d * v[at.xi + c];
+            for (i, l) in self.linear.iter().enumerate() {
+                let d = dot(r, data(i)) * precision;
+                let z = l.z + g * l.stride;
+                adjoint[l.effect] += d; // いったん平均への勾配をためる
+                adjoint[l.xi] += d * v[z];
+                adjoint[z] = d * v[l.xi];
             }
         }
-        let cells = (n_geos * n_times) as f64;
-        logp -= cells * sigma.ln() + 0.5 * squares * precision;
-        adjoint[at.sigma] = (squares * precision - cells) / sigma;
+        logp -= cells as f64 * sigma.ln() + 0.5 * squares * precision;
+        adjoint[at.sigma] = (squares * precision - cells as f64) / sigma;
         for (d, &(k, w0, w1)) in ws.dmu.iter().zip(&self.knots) {
             adjoint[at.knots.start + k] += d * precision * w0;
             if w1 != 0.0 {
                 adjoint[at.knots.start + k + 1] += d * precision * w1;
             }
         }
-        for m in 0..n_channels {
-            let s = adjoint[at.effect + m];
-            let [d_alpha, d_ec, d_eta] = ws.roi_terms[m];
-            adjoint[at.alpha + m] -= s * d_alpha;
-            adjoint[at.ec + m] = dh_dec(m) * (adjoint[at.ec + m] - s * d_ec);
-            adjoint[at.eta + m] -= s * d_eta;
-            for g in 0..n_geos {
-                let z = &mut adjoint[at.z + g * n_channels + m];
-                *z = v[at.eta + m] * (*z - s * ws.via_roi[m * n_geos + g]);
+        // 平均への勾配を、平均を決めるパラメータに配る
+        for (j, c) in self.channels.iter().enumerate() {
+            let s = ws.mean_adjoint[j];
+            let [d_effect, d_eta, d_alpha, d_ec, d_slope] = ws.mean_d[j];
+            adjoint[c.effect] = s * d_effect;
+            adjoint[c.eta] += s * d_eta;
+            adjoint[c.alpha] += s * d_alpha;
+            adjoint[c.ec] += s * d_ec;
+            adjoint[c.slope] += s * d_slope;
+            let mean_dz = &ws.mean_dz[j * n_geos..][..n_geos];
+            // 対数正規で、増分の半分を超える地域があると、z の勾配は大きな値どうしの引き算になる。
+            // その地域だけは、ほかの地域の和を直接取って、桁落ちを避ける。
+            let dominant =
+                (!normal).then(|| mean_dz.iter().position(|m| -m > 0.5 * v[c.eta])).flatten();
+            let rest = dominant.map(|top| {
+                let others = (0..n_geos).filter(|&g| g != top);
+                let d: f64 = others.clone().map(|g| adjoint[c.z + g * c.stride]).sum();
+                let dz: f64 = others.map(|g| mean_dz[g]).sum();
+                -adjoint[c.z + top * c.stride] * dz + mean_dz[top] * d
+            });
+            for (g, m) in mean_dz.iter().enumerate() {
+                let z = &mut adjoint[c.z + g * c.stride];
+                *z = match rest {
+                    Some(value) if dominant == Some(g) => value,
+                    _ => v[c.eta] * *z + s * m,
+                };
             }
-            if self.roi.is_some() {
-                adjoint[at.effect + m] = s / v[at.effect + m];
+        }
+        for l in &self.linear {
+            if let Some(solve) = &l.solve {
+                let total = adjoint[l.effect];
+                let scale = total / solve.sum;
+                adjoint[l.effect] = scale * solve.total;
+                for (g, m) in solve.per_geo.iter().enumerate() {
+                    let z = l.z + g * l.stride;
+                    adjoint[l.xi] -= scale * m * v[z];
+                    adjoint[z] -= scale * m * v[l.xi];
+                }
             }
         }
 

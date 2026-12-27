@@ -5,10 +5,12 @@
 ```sh
 cd golden
 uv sync
-uv run python export.py roi        # out/roi.npz。ほかに coef、roi_small、coef_small
+uv run python export.py            # 全部のケースを out/*.npz に。4つずつ並列で約2分
+uv run python export.py all_geo    # 1つだけ。roi、coef、*_small、large と、common.py の TYPE_CASES の _geo、_nat
 uv run python export_media.py      # out/media.npz。Adstock と Hill の端の条件
-uv run python check_golden.py      # 正解データを NumPy だけで検算(4種類の書き出し後)
-uv run python profile_stock.py     # 本家の勾配の時間と回数
+uv run python check_golden.py      # 正解データを NumPy だけで検算(全部の書き出し後)
+uv run python truth.py             # 本家の勾配が桁落ちする2成分を、60桁の十進数で計算し直す
+uv run python profile_stock.py     # 本家の勾配の時間と回数。large を付けると、大きいモデルの時間
 ```
 
 差し替えの確認は、wheel を入れてから実行する。`uv sync` や `--no-sync` のない `uv run` は wheel を消すので、入れた後は `--no-sync` を付ける。
@@ -17,8 +19,9 @@ uv run python profile_stock.py     # 本家の勾配の時間と回数
 # golden/ で実行する。Rust を変えたら、この2行をやり直す
 uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i .venv/bin/python -o ../target/wheels
 uv pip install --reinstall --no-deps ../target/wheels/meridian_lite-*.whl
-uv run --no-sync python check_install.py          # 全部。1分以内
-uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_roi、priors_coef、shapes、fallback、interrupt)
+uv run --no-sync python check_install.py          # 全部。約1分半
+uv run --no-sync python check_install.py base     # 組ごと(base、geo、nat)。どれも1分以内
+uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_types、fallback、all_geo、rf_nat など)
 ```
 
-`data/geo_media.csv` は Meridian に付属する模擬データ(Apache-2.0、https://github.com/google/meridian)。`out/` は git に入れず、上のコマンドで作り直す。
+`data/geo_media.csv` は Meridian に付属する模擬データ(Apache-2.0、https://github.com/google/meridian)。リーチとフリークエンシー、オーガニック、広告以外の施策は付属しないので、`common.py` の `synthesize` が、乱数の種を固定してこのデータから作る。`out/` は git に入れず、上のコマンドで作り直す。

@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, sync::atomic::Ordering::Relaxed};
 
-use meridian_core::{Inputs, Media, ModelError, Prior, Priors, Roi, SampleError, Settings};
+use meridian_core::{
+    Inputs, Media, ModelError, NonMedia, Prior, Priors, SampleError, Settings, Treatment,
+};
 use numpy::{
     Element, IntoPyArray, PyArray2, PyArray3, PyReadonlyArray, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods, ndarray,
@@ -42,7 +44,11 @@ fn prior((kind, params): &Spec) -> PyResult<Prior> {
         ("normal", &[loc, scale]) => Prior::Normal { loc, scale },
         ("half_normal", &[scale]) => Prior::HalfNormal { scale },
         ("log_normal", &[loc, scale]) => Prior::LogNormal { loc, scale },
+        ("shifted_log_normal", &[loc, scale, shift]) => {
+            Prior::ShiftedLogNormal { loc, scale, shift }
+        }
         ("uniform", &[low, high]) => Prior::Uniform { low, high },
+        ("beta", &[a, b]) => Prior::Beta { a, b },
         ("truncated_normal", &[loc, scale, low, high]) => {
             Prior::TruncatedNormal { loc, scale, low, high }
         }
@@ -51,30 +57,49 @@ fn prior((kind, params): &Spec) -> PyResult<Prior> {
     })
 }
 
-fn priors(mut specs: HashMap<String, Vec<Spec>>) -> PyResult<Priors> {
-    let mut take = |name: &str| -> PyResult<Vec<Prior>> {
-        let specs = specs
+/// 名前ごとの、要素の事前分布の列
+struct Specs(HashMap<String, Vec<Spec>>);
+
+impl Specs {
+    fn take(&mut self, name: &str) -> PyResult<Vec<Prior>> {
+        let specs = self
+            .0
             .remove(name)
             .ok_or_else(|| value_error(format!("事前分布 {name} がありません")))?;
         specs.iter().map(prior).collect()
-    };
-    let sigma = match take("sigma")?[..] {
+    }
+}
+
+fn priors(specs: HashMap<String, Vec<Spec>>) -> PyResult<Priors> {
+    let mut specs = Specs(specs);
+    let sigma = match specs.take("sigma")?[..] {
         [sigma] => sigma,
         _ => return Err(value_error("sigma の事前分布は1つだけです")),
     };
     Ok(Priors {
         sigma,
-        knots: take("knots")?,
-        tau: take("tau")?,
-        alpha: take("alpha")?,
-        ec: take("ec")?,
-        eta: take("eta")?,
-        slope: take("slope")?,
-        effect: take("effect")?,
-        gamma: take("gamma")?,
-        xi: take("xi")?,
+        knots: specs.take("knots")?,
+        tau: specs.take("tau")?,
+        gamma: specs.take("gamma")?,
+        xi: specs.take("xi")?,
     })
 }
+
+/// 広告の種類1つ分。(広告量かリーチ, フリークエンシー, Hill を使うか, 総量, 事前分布)
+type TreatmentArrays<'py> = (
+    PyReadonlyArray3<'py, f64>,
+    Option<PyReadonlyArray3<'py, f64>>,
+    Vec<bool>,
+    Option<PyReadonlyArray1<'py, f64>>,
+    HashMap<String, Vec<Spec>>,
+);
+
+/// 広告以外の施策。(値, 基準の値と成果の合計, 事前分布)
+type NonMediaArrays<'py> = (
+    PyReadonlyArray3<'py, f64>,
+    Option<(PyReadonlyArray1<'py, f64>, f64)>,
+    HashMap<String, Vec<Spec>>,
+);
 
 #[pyclass(frozen)]
 struct Model(meridian_core::Model);
@@ -117,44 +142,79 @@ type Draws<'py> = (
 
 #[pymethods]
 impl Model {
-    /// 配列の並びは `meridian_core::Inputs` と同じ。`media` は `[地域][広告の時間][チャネル]`。
+    /// 配列の並びは `meridian_core::Inputs` と同じ。広告量とリーチは `[地域][広告の時間][チャネル]`。
     #[new]
-    #[pyo3(signature = (kpi, media, max_lag, controls, knot_weights, baseline_geo, cost, outcome_per_kpi, prior_specs))]
+    #[pyo3(signature = (kpi, treatments, max_lag, controls, non_media, knot_weights, baseline_geo, outcome_per_kpi, prior_specs))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         kpi: PyReadonlyArray2<'_, f64>,
-        media: PyReadonlyArray3<'_, f64>,
+        treatments: Vec<TreatmentArrays<'_>>,
         max_lag: usize,
         controls: PyReadonlyArray3<'_, f64>,
+        non_media: Option<NonMediaArrays<'_>>,
         knot_weights: PyReadonlyArray2<'_, f64>,
         baseline_geo: usize,
-        cost: Option<PyReadonlyArray1<'_, f64>>,
-        outcome_per_kpi: Option<PyReadonlyArray2<'_, f64>>,
+        outcome_per_kpi: PyReadonlyArray2<'_, f64>,
         prior_specs: HashMap<String, Vec<Spec>>,
     ) -> PyResult<Self> {
         let priors = priors(prior_specs)?;
         let &[n_geos, n_times] = kpi.shape() else { unreachable!("2次元の配列") };
-        let &[_, n_media_times, n_channels] = media.shape() else {
-            unreachable!("3次元の配列")
-        };
-        let values = slice(&media, &[n_geos, n_media_times, n_channels], "media")?;
-        let media = Media::new(values, [n_geos, n_media_times, n_channels], n_times, max_lag)
+
+        let mut list = Vec::new();
+        for (values, frequency, hill, total, specs) in &treatments {
+            let &[_, n_media_times, n_channels] = values.shape() else {
+                unreachable!("3次元の配列")
+            };
+            let shape = [n_geos, n_media_times, n_channels];
+            let values = slice(values, &shape, "media")?;
+            let media = match frequency {
+                None => Media::new(values, shape, n_times, max_lag)
+                    .and_then(|m| m.with_saturation(hill)),
+                Some(frequency) => {
+                    let frequency = slice(frequency, &shape, "frequency")?;
+                    Media::reach_frequency(values, frequency, hill, shape, n_times, max_lag)
+                }
+            }
             .map_err(value_error)?;
-        let roi = match (&cost, &outcome_per_kpi) {
-            (Some(cost), Some(outcome)) => Some(Roi {
-                cost: slice(cost, &[n_channels], "cost")?,
-                outcome_per_kpi: slice(outcome, &[n_geos, n_times], "outcome_per_kpi")?,
-            }),
-            (None, None) => None,
-            _ => return Err(value_error("cost と outcome_per_kpi は両方指定するか、両方省きます")),
+            let total = total.as_ref().map(|t| slice(t, &[n_channels], "total")).transpose()?;
+            let mut specs = Specs(specs.clone());
+            list.push(Treatment {
+                media,
+                total,
+                alpha: specs.take("alpha")?,
+                ec: specs.take("ec")?,
+                eta: specs.take("eta")?,
+                slope: specs.take("slope")?,
+                effect: specs.take("effect")?,
+            });
+        }
+
+        let non_media = match &non_media {
+            None => None,
+            Some((values, contribution, specs)) => {
+                let &[_, _, n] = values.shape() else { unreachable!("3次元の配列") };
+                let contribution = match contribution {
+                    None => None,
+                    Some((baseline, total)) => Some((slice(baseline, &[n], "baseline")?, *total)),
+                };
+                let mut specs = Specs(specs.clone());
+                Some(NonMedia {
+                    values: slice(values, &[n_geos, n_times, n], "non_media")?,
+                    contribution,
+                    effect: specs.take("effect")?,
+                    xi: specs.take("xi")?,
+                })
+            }
         };
+
         let inputs = Inputs {
             kpi: slice(&kpi, &[n_geos, n_times], "kpi")?,
-            media,
+            treatments: list,
             controls: slice(&controls, &[n_geos, n_times, priors.gamma.len()], "controls")?,
+            non_media,
             knot_weights: slice(&knot_weights, &[priors.knots.len(), n_times], "knot_weights")?,
             baseline_geo,
-            roi,
+            outcome_per_kpi: Some(slice(&outcome_per_kpi, &[n_geos, n_times], "outcome_per_kpi")?),
             priors,
         };
         let model = meridian_core::Model::new(inputs).map_err(|e: ModelError| value_error(e))?;

@@ -10,7 +10,7 @@ import arviz as az
 import numpy as np
 from meridian import backend, constants
 from meridian.backend import config
-from meridian.model import posterior_sampler, prior_distribution, spec
+from meridian.model import equations, posterior_sampler, prior_distribution, spec
 
 from . import _native
 
@@ -18,10 +18,14 @@ from . import _native
 # ここにない項目は、既定値から変わっていれば本家で計算する(本家に項目が増えた場合も同じ)。
 _FREE_SPEC_FIELDS = {
     "prior", "max_lag", "adstock_decay_spec", "saturation_spec", "media_prior_type",
-    "paid_media_prior_type",
+    "paid_media_prior_type", "rf_prior_type", "organic_media_prior_type",
+    "organic_rf_prior_type", "non_media_treatments_prior_type",
+    # 全国モデルでは本家が置き換えるので、置き換えた後の値を下で調べる
+    "media_effects_dist", "unique_sigma_for_each_geo",
     # 以下は前処理にだけ効き、結果は ModelContext の配列に入っている
     "knots", "enable_aks", "baseline_geo", "population_scaled_controls",
-    "control_population_scaling_id",
+    "control_population_scaling_id", "non_media_baseline_values",
+    "population_scaled_non_media_channels", "non_media_population_scaling_id",
 }
 
 _TFD = backend.tfd
@@ -31,12 +35,43 @@ _PRIOR_KINDS = {
     _TFD.HalfNormal: ("half_normal", ("scale",)),
     _TFD.LogNormal: ("log_normal", ("loc", "scale")),
     _TFD.Uniform: ("uniform", ("low", "high")),
+    _TFD.Beta: ("beta", ("concentration1", "concentration0")),
     _TFD.TruncatedNormal: ("truncated_normal", ("loc", "scale", "low", "high")),
     _TFD.Deterministic: ("fixed", ("loc",)),
 }
 
 # NUTS の目標採択率。本家の既定と同じ
 _TARGET_ACCEPT = 0.85
+
+
+@dataclasses.dataclass(frozen=True)
+class _Kind:
+    """広告の種類。"""
+
+    suffix: str  # パラメータ名の接尾辞
+    data: str  # InputData の項目
+    count: str  # ModelContext の、チャネル数の属性
+    tensors: str  # ModelContext の属性
+    scaled: str  # そのうち、スケーリング済みの広告量かリーチ
+    frequency: str | None
+    spec_name: str  # adstock_decay_spec と saturation_spec の属性
+    prior_type: str  # ModelSpec の、事前分布を何に置くか
+    by_total: str  # 係数以外に対応している置き先
+
+
+# 並びは、本家の同時分布と同じ
+_KINDS = (
+    _Kind("m", "media", "n_media_channels", "media_tensors", "media_scaled", None,
+          "media", "effective_media_prior_type", "roi"),
+    _Kind("rf", "reach", "n_rf_channels", "rf_tensors", "reach_scaled", "frequency",
+          "rf", "effective_rf_prior_type", "roi"),
+    _Kind("om", "organic_media", "n_organic_media_channels", "organic_media_tensors",
+          "organic_media_scaled", None, "organic_media", "organic_media_prior_type",
+          "contribution"),
+    _Kind("orf", "organic_reach", "n_organic_rf_channels", "organic_rf_tensors",
+          "organic_reach_scaled", "organic_frequency", "organic_rf", "organic_rf_prior_type",
+          "contribution"),
+)
 
 
 class _Unsupported(Exception):
@@ -47,24 +82,27 @@ def _is_int(value, minimum):
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
 
 
+def _kinds(ctx):
+    """データにある広告の種類。"""
+    return [k for k in _KINDS if getattr(ctx.input_data, k.data) is not None]
+
+
+def _effect_name(ctx, kind):
+    """事前分布を置くパラメータの名前。roi_m、contribution_om、beta_rf など。"""
+    prior_type = getattr(ctx.model_spec, kind.prior_type)
+    return f"{'beta' if prior_type == 'coefficient' else prior_type}_{kind.suffix}"
+
+
+def _non_media_effect_name(ctx):
+    by_coefficient = ctx.model_spec.non_media_treatments_prior_type == "coefficient"
+    return constants.GAMMA_N if by_coefficient else constants.CONTRIBUTION_N
+
+
 def _check_model(ctx):
     """データと ModelSpec が、対応している範囲かを調べる。"""
     reasons = []
     if config.get_backend() is not config.Backend.JAX:
         reasons.append("JAX 以外のバックエンドには対応していません")
-    data = ctx.input_data
-    if data.media is None:
-        reasons.append("広告(media)がないデータには対応していません")
-    for attr, name in (
-        ("reach", "リーチとフリークエンシー"),
-        ("organic_media", "オーガニックの広告"),
-        ("organic_reach", "オーガニックのリーチとフリークエンシー"),
-        ("non_media_treatments", "広告以外の施策"),
-    ):
-        if getattr(data, attr) is not None:
-            reasons.append(f"{name}には対応していません")
-    if ctx.n_geos < 2:
-        reasons.append("全国モデル(地域が1つ)には対応していません")
 
     model_spec = ctx.model_spec
     if type(model_spec) is not spec.ModelSpec:
@@ -75,21 +113,30 @@ def _check_model(ctx):
         value, default = getattr(model_spec, field.name), field.default
         if value is not default and (default is None or value != default):
             reasons.append(f"ModelSpec の {field.name} は、既定値だけに対応しています")
-    if model_spec.effective_media_prior_type not in ("roi", "coefficient"):
-        reasons.append(
-            f"media_prior_type={model_spec.effective_media_prior_type!r} には対応していません"
-            "(roi か coefficient)"
-        )
+    if not ctx.is_national and ctx.media_effects_dist != constants.MEDIA_EFFECTS_LOG_NORMAL:
+        reasons.append("地域別モデルの media_effects_dist は、log_normal だけに対応しています")
+    if ctx.unique_sigma_for_each_geo:
+        reasons.append("unique_sigma_for_each_geo には対応していません")
+
+    types = [(k.prior_type, k.by_total) for k in _kinds(ctx)]
+    if ctx.input_data.non_media_treatments is not None:
+        types.append(("non_media_treatments_prior_type", "contribution"))
+    for name, by_total in types:
+        value = getattr(model_spec, name)
+        if value not in (by_total, "coefficient"):
+            label = name.removeprefix("effective_")
+            reasons.append(
+                f"{label}={value!r} には対応していません({by_total} か coefficient)"
+            )
     if reasons:
         raise _Unsupported(*reasons)
 
-    # ここから先の値は、広告があり、上の設定が対応範囲のときだけ作れる
-    for label, value, only in (
-        ("adstock_decay_spec", ctx.adstock_decay_spec.media, "geometric"),
-        ("saturation_spec", ctx.saturation_spec.media, "hill"),
-    ):
-        if any(v != only for v in np.atleast_1d(value)):
-            reasons.append(f"{label} は {only!r} だけに対応しています")
+    # ここから先の値は、上の設定が対応範囲のときだけ作れる
+    for kind in _kinds(ctx):
+        decay = getattr(ctx.adstock_decay_spec, kind.spec_name)
+        if any(v != "geometric" for v in np.atleast_1d(decay)):
+            reasons.append("adstock_decay_spec は 'geometric' だけに対応しています")
+            break
     if reasons:
         raise _Unsupported(*reasons)
 
@@ -99,14 +146,21 @@ def _prior(name, dist, size):
     outer = dist
     while isinstance(dist, prior_distribution._BATCH_BROADCAST_BASE_TYPE):
         dist = dist.distribution
-    if type(dist) not in _PRIOR_KINDS:
+    if type(dist) in _PRIOR_KINDS:
+        kind, attrs = _PRIOR_KINDS[type(dist)]
+        values = [getattr(dist, a) for a in attrs]
+    elif (  # ずらした対数正規(リーチとフリークエンシーの ec の既定)
+        type(dist) is _TFD.TransformedDistribution
+        and type(dist.bijector) is backend.bijectors.Shift
+        and type(dist.distribution) is _TFD.LogNormal
+    ):
+        kind = "shifted_log_normal"
+        values = [dist.distribution.loc, dist.distribution.scale, dist.bijector.shift]
+    else:
         raise _Unsupported(f"{name} の事前分布 {type(dist).__name__} には対応していません")
     if int(np.prod(outer.batch_shape)) != size:
         raise _Unsupported(f"{name} の事前分布の形 {outer.batch_shape} には対応していません")
-    kind, attrs = _PRIOR_KINDS[type(dist)]
-    params = [
-        np.broadcast_to(np.asarray(getattr(dist, a), np.float64), (size,)) for a in attrs
-    ]
+    params = [np.broadcast_to(np.asarray(v, np.float64), (size,)) for v in values]
     return [(kind, [float(p[i]) for p in params]) for i in range(size)]
 
 
@@ -117,52 +171,104 @@ def _array(value):
 def _build_model(ctx):
     """ModelContext から Rust のモデルを作る。扱えないときは _Unsupported。"""
     _check_model(ctx)
-    n_geos, n_times, n_channels = ctx.n_geos, ctx.n_times, ctx.n_media_channels
+    n_geos, n_times = ctx.n_geos, ctx.n_times
     n_controls, n_knots = ctx.n_controls, ctx.knot_info.n_knots
-    is_roi = ctx.model_spec.effective_media_prior_type == "roi"
+    kinds = _kinds(ctx)
+    n_non_media = ctx.n_non_media_channels
     prior = ctx.prior_broadcast
-    effect = constants.ROI_M if is_roi else constants.BETA_M
-    specs, reasons = {}, []
-    for key, name, size in (
+    reasons = []
+
+    def specs(wanted):
+        """(Rust での名前, 本家での名前, 要素の数) の列から、事前分布を読む。"""
+        out = {}
+        for key, name, size in wanted:
+            try:
+                # 要素がなければ、その事前分布は使わない
+                out[key] = _prior(name, getattr(prior, name), size) if size else []
+            except _Unsupported as e:
+                reasons.extend(e.args)
+        return out
+
+    common = specs((
         ("knots", constants.KNOT_VALUES, n_knots),
         ("sigma", constants.SIGMA, 1),
         ("tau", constants.TAU_G_EXCL_BASELINE, n_geos - 1),
-        ("alpha", constants.ALPHA_M, n_channels),
-        ("ec", constants.EC_M, n_channels),
-        ("eta", constants.ETA_M, n_channels),
-        ("slope", constants.SLOPE_M, n_channels),
-        ("effect", effect, n_channels),
         ("gamma", constants.GAMMA_C, n_controls),
         ("xi", constants.XI_C, n_controls),
-    ):
-        try:
-            # 統制変数がなければ、その事前分布は使わない
-            specs[key] = _prior(name, getattr(prior, name), size) if size else []
-        except _Unsupported as e:
-            reasons.extend(e.args)
-    if any(kind != "fixed" for kind, _ in specs.get("slope", [])):
-        reasons.append("傾き slope_m は固定値だけに対応しています")
+    ))
+    treatment_specs = []
+    for kind in kinds:
+        n = getattr(ctx, kind.count)
+        treatment_specs.append(specs(
+            (key, name, n) for key, name in (
+                *((k, f"{k}_{kind.suffix}") for k in ("alpha", "ec", "eta", "slope")),
+                ("effect", _effect_name(ctx, kind)),
+            )
+        ))
+    non_media_specs = specs((
+        ("effect", _non_media_effect_name(ctx), n_non_media),
+        ("xi", constants.XI_N, n_non_media),
+    )) if n_non_media else None
+    hills = [
+        np.broadcast_to(
+            np.atleast_1d(getattr(ctx.saturation_spec, k.spec_name)) == "hill",
+            (getattr(ctx, k.count),),
+        ).tolist()
+        for k in kinds
+    ]
+    for kind, spec_, hill in zip(kinds, treatment_specs, hills):
+        # リーチとフリークエンシーだけは、傾きも推定できる
+        if kind.frequency is None and any(
+            h and s[0] != "fixed" for h, s in zip(hill, spec_.get("slope", []))
+        ):
+            reasons.append(f"傾き slope_{kind.suffix} は固定値だけに対応しています")
     if reasons:
         raise _Unsupported(*reasons)
 
-    cost = outcome = None
-    if is_roi:
-        revenue = ctx.revenue_per_kpi
-        revenue = np.ones((n_geos, n_times)) if revenue is None else _array(revenue)
-        cost = _array(ctx.media_tensors.prior_denominator)
-        outcome = _array(
-            revenue
-            * _array(ctx.population)[:, None]
-            * np.float64(ctx.kpi_transformer.population_scaled_stdev)
+    treatments = []
+    for kind, spec_, hill in zip(kinds, treatment_specs, hills):
+        tensors = getattr(ctx, kind.tensors)
+        prior_type = getattr(ctx.model_spec, kind.prior_type)
+        total = None
+        if prior_type == "roi":
+            total = _array(tensors.prior_denominator)
+        elif prior_type == "contribution":
+            total = np.full(getattr(ctx, kind.count), ctx.total_outcome, np.float64)
+        frequency = None
+        if kind.frequency:
+            frequency = _array(getattr(tensors, kind.frequency))
+        treatments.append(
+            (_array(getattr(tensors, kind.scaled)), frequency, hill, total, spec_)
         )
+
+    non_media = None
+    if n_non_media:
+        contribution = None
+        if ctx.model_spec.non_media_treatments_prior_type == "contribution":
+            # 基準の値は、本家の関数で求めて標準化する
+            baseline = ctx.non_media_transformer.forward(
+                equations.ModelEquations(ctx).compute_non_media_treatments_baseline(),
+                apply_population_scaling=False,
+            )
+            contribution = (_array(baseline), float(ctx.total_outcome))
+        non_media = (
+            _array(ctx.non_media_treatments_normalized), contribution, non_media_specs
+        )
+
+    revenue = ctx.revenue_per_kpi
+    revenue = np.ones((n_geos, n_times)) if revenue is None else _array(revenue)
+    outcome = _array(
+        revenue
+        * _array(ctx.population)[:, None]
+        * np.float64(ctx.kpi_transformer.population_scaled_stdev)
+    )
     controls = (
         _array(ctx.controls_scaled) if n_controls else np.zeros((n_geos, n_times, 0))
     )
     try:
         return _native.Model(
-            _array(ctx.kpi_scaled), _array(ctx.media_tensors.media_scaled),
-            ctx.model_spec.max_lag, controls, _array(ctx.knot_info.weights),
-            int(ctx.baseline_geo_idx), cost, outcome, specs,
+            _array(ctx.kpi_scaled), treatments, ctx.model_spec.max_lag, controls, non_media,
+            _array(ctx.knot_info.weights), int(ctx.baseline_geo_idx), outcome, common,
         )
     except ValueError as e:
         # 値の範囲など、Rust 側の制限。本家で計算できる可能性があるので回す
@@ -279,24 +385,34 @@ class FastPosteriorSampler(posterior_sampler.PosteriorMCMCSampler):
     def _latent_shapes(self):
         """Rust が返すパラメータの、名前と形。並び順は Rust(本家の同時分布)と同じ。"""
         ctx = self._model_context
-        g, m, c = ctx.n_geos, ctx.n_media_channels, ctx.n_controls
-        is_roi = ctx.model_spec.effective_media_prior_type == "roi"
+        g, c, n = ctx.n_geos, ctx.n_controls, ctx.n_non_media_channels
         shapes = [
             (constants.KNOT_VALUES, (ctx.knot_info.n_knots,)),
             (constants.SIGMA, ()),
             (constants.TAU_G_EXCL_BASELINE, (g - 1,)),
-            (constants.ALPHA_M, (m,)),
-            (constants.EC_M, (m,)),
-            (constants.ETA_M, (m,)),
-            (constants.SLOPE_M, (m,)),
-            (constants.BETA_GM_DEV, (g, m)),
-            (constants.ROI_M if is_roi else constants.BETA_M, (m,)),
         ]
+        for kind in _kinds(ctx):
+            s = kind.suffix
+            m = getattr(ctx, kind.count)
+            shapes += [
+                (f"alpha_{s}", (m,)),
+                (f"ec_{s}", (m,)),
+                (f"eta_{s}", (m,)),
+                (f"slope_{s}", (m,)),
+                (f"beta_g{s}_dev", (g, m)),
+                (_effect_name(ctx, kind), (m,)),
+            ]
         if c:
             shapes += [
                 (constants.GAMMA_C, (c,)),
                 (constants.XI_C, (c,)),
                 (constants.GAMMA_GC_DEV, (g, c)),
+            ]
+        if n:
+            shapes += [
+                (constants.XI_N, (n,)),
+                (constants.GAMMA_GN_DEV, (g, n)),
+                (_non_media_effect_name(ctx), (n,)),
             ]
         return shapes
 

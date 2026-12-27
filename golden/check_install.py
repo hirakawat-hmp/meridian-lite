@@ -1,8 +1,10 @@
 """wheel で入れた meridian_lite を、本家と比べて確かめる。
 
 先に wheel を golden/.venv に入れる(golden/README.md)。引数なしで実行すると、
-下の確認を別々のプロセスで並列に動かす。`python check_install.py 名前` で1つだけ動かせる。
+下の確認を別々のプロセスで並列に動かす。引数に組の名前(base、geo、nat)を渡すと、その組だけ、
+CHECKS の名前(`all_geo`、`rf_nat` など)を渡すと、その1つだけを動かす。
 """
+import functools
 import os
 import pathlib
 import signal
@@ -11,10 +13,11 @@ import sys
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import jax
 import numpy as np
-from common import build_model
+from common import ALL_TYPES, TYPE_CASES, build_model
 
 import meridian_lite
 from meridian import backend, constants
@@ -56,7 +59,7 @@ def check_logp(label, mmm, latents):
     template = setup.bijector.forward(setup.initial_state)
     assert set(template._asdict()) == set(latents), (list(template._asdict()), list(latents))
     lp = mmm.inference_data.sample_stats.lp.values.ravel()
-    flat = {k: v.reshape(-1, *v.shape[2:]) for k, v in latents.items()}
+    flat = {k: v.reshape(v.shape[0] * v.shape[1], *v.shape[2:]) for k, v in latents.items()}
     x = jax.vmap(lambda one: setup.bijector.inverse(type(template)(**one)))(flat)
     want = np.asarray(jax.vmap(lambda x: setup.target.log_prob([x]))(x))
     assert want.dtype == np.float64 and np.isfinite(want).all()
@@ -177,36 +180,65 @@ def check_shapes():
     check_logp("knots=10、統制変数と revenue_per_kpi なし、広告だけの期間あり", ours, latents)
 
 
+def check_types(name, national):
+    """ほかの種類を足したモデル。本家と同じ形、lp、分析と最適化。"""
+    size = dict(n_geos=1, n_times=60) if national else dict(n_geos=4, n_times=40)
+    args = size | TYPE_CASES[name]
+    label = f"{name}({'全国' if national else '地域別'})"
+    stock = build_model(**args)
+    stock.sample_posterior(**(ARGS | dict(n_adapt=10, n_burnin=5)))
+    meridian_lite.install(fallback="error")
+    ours = build_model(**args)
+    latents, seconds = fit(ours)
+    compare_structure(label, stock, ours)
+    check_logp(label, ours, latents)
+
+    roi = np.asarray(analyzer.Analyzer(
+        model_context=ours.model_context, inference_data=ours.inference_data).roi())
+    n_paid = ours.model_context.n_media_channels + ours.model_context.n_rf_channels
+    assert roi.shape == (2, 30, n_paid) and np.isfinite(roi).all(), roi.shape
+    optimized = optimizer.BudgetOptimizer(ours).optimize().optimized_data
+    assert np.isfinite(optimized.spend.values).all() and optimized.spend.size == n_paid
+    print(f"{label}: Analyzer.roi() と BudgetOptimizer().optimize() が動く。推定 {seconds:.2f} 秒")
+
+
+def check_priors_types():
+    """ほかの種類の事前分布を、既定と違う値にする。"""
+    prior = prior_distribution.PriorDistribution(
+        roi_rf=dist(tfd.LogNormal, [0.1, 0.4], [0.5, 0.7], name="roi_rf"),
+        alpha_rf=dist(tfd.Beta, [2.0, 3.0], [2.0, 4.0], name="alpha_rf"),
+        ec_rf=tfd.TransformedDistribution(
+            tfd.LogNormal(np.array([0.3, 0.9]), np.float64(0.5)),
+            backend.bijectors.Shift(np.float64(0.2)), name="ec_rf"),
+        slope_rf=dist(tfd.Deterministic, [1.0, 2.0], name="slope_rf"),
+        contribution_om=dist(tfd.Beta, [2.0, 3.0], [50.0, 80.0], name="contribution_om"),
+        ec_om=dist(tfd.LogNormal, -0.2, [0.4, 0.6], name="ec_om"),
+        slope_orf=dist(tfd.HalfNormal, 2.0, name="slope_orf"),
+        contribution_orf=dist(tfd.TruncatedNormal, 0.02, 0.05, 0.001, 0.5,
+                              name="contribution_orf"),
+        contribution_n=dist(tfd.Normal, [0.0, 0.1], [0.05, 0.2], name="contribution_n"),
+        xi_n=dist(tfd.HalfNormal, [1.0, 2.0], name="xi_n"),
+    )
+    meridian_lite.install(fallback="error")
+    mmm = build_model(n_geos=4, n_times=40, add=ALL_TYPES, prior=prior)
+    latents, _ = fit(mmm)
+    check_logp("種類ごとの独自の事前分布", mmm, latents)
+
+
 def check_fallback():
     """対応していない設定と引数は、理由を警告して本家に回る。"""
-    def rf(builder, df):
-        df["rf_reach"] = df["Channel0_impression"] / 2
-        df["rf_frequency"] = 2.0
-        df["rf_spend"] = df["Channel0_spend"]
-        return builder.with_reach(
-            df, reach_cols=["rf_reach"], frequency_cols=["rf_frequency"],
-            rf_spend_cols=["rf_spend"], rf_channels=["rf"],
-        )
-
-    def organic(builder, df):
-        return builder.with_organic_media(
-            df, organic_media_cols=["Channel0_impression"], organic_media_channels=["organic"])
-
-    def non_media(builder, df):
-        return builder.with_non_media_treatments(
-            df, non_media_treatment_cols=["sentiment_score_control"])
-
     holdout = np.zeros((5, 60), bool)
     holdout[:, -5:] = True
     period = np.zeros((60, 4), bool)
     period[20:] = True
+    rf_period = np.zeros((60, 2), bool)
+    rf_period[20:] = True
     times = build_model(**SMALL).input_data.time.values
     prior = prior_distribution.PriorDistribution
     specs = {
-        "リーチとフリークエンシー": dict(extra=rf),
-        "オーガニック": dict(extra=organic),
-        "広告以外の施策": dict(extra=non_media, controls=False),
-        "全国モデル": dict(n_geos=1),
+        "RF の mROI": dict(add=("rf",), rf_prior_type="mroi"),
+        "RF の貢献度": dict(add=("rf",), rf_prior_type="contribution"),
+        "RF の較正期間": dict(add=("rf",), rf_roi_calibration_period=rf_period),
         "ホールドアウト": dict(holdout_id=holdout),
         "較正期間": dict(roi_calibration_period=period),
         "changepoints": dict(changepoints={"Channel0": [str(times[30])]}, knots=1),
@@ -215,12 +247,12 @@ def check_fallback():
         "hill_before_adstock": dict(hill_before_adstock=True),
         "正規の地域効果": dict(media_effects_dist="normal"),
         "幾何減衰以外": dict(adstock_decay_spec="binomial"),
-        "一部チャネルだけ Hill なし": dict(saturation_spec={"Channel1": "none"}),
         "mROI": dict(prior_type="mroi"),
         "貢献度": dict(prior_type="contribution"),
         "傾きが固定値でない": dict(
             prior=prior(slope_m=dist(tfd.LogNormal, 0.0, 0.1, name="slope_m"))),
-        "対応外の分布": dict(prior=prior(alpha_m=dist(tfd.Beta, 2.0, 2.0, name="alpha_m"))),
+        "対応外の分布": dict(prior=prior(
+            alpha_m=dist(tfd.Kumaraswamy, 2.0, 2.0, name="alpha_m"))),
         "TruncatedNormal の範囲が無限": dict(prior=prior(ec_m=dist(
             tfd.TruncatedNormal, 0.8, 0.8, 0.1, np.inf, name="ec_m"))),
     }
@@ -320,32 +352,43 @@ def check_interrupt():
 
 CHECKS = {
     f.__name__.removeprefix("check_"): f
-    for f in (check_basic, check_priors_roi, check_priors_coef, check_shapes, check_fallback,
-              check_interrupt)
+    for f in (check_basic, check_priors_roi, check_priors_coef, check_priors_types, check_shapes,
+              check_fallback, check_interrupt)
 }
+GROUPS = {"base": list(CHECKS)}
+CHECKS |= {
+    f"{name}_{'nat' if national else 'geo'}": functools.partial(check_types, name, national)
+    for name in TYPE_CASES
+    for national in (False, True)
+}
+for suffix in ("geo", "nat"):  # ほかの種類を足したモデル。地域別と全国
+    GROUPS[suffix] = [f"{name}_{suffix}" for name in TYPE_CASES]
+# 同時に動かす数。1つで 1GB ほど使う
+PARALLEL = 10
 
 
 def main():
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 1 and sys.argv[1] in CHECKS:
         # 付属の確認が出す、本家の注意書きは省く
         warnings.filterwarnings("ignore", module="meridian")
         CHECKS[sys.argv[1]]()
         return 0
     start = time.time()
     env = os.environ | {"PYTHONWARNINGS": "ignore", "TF_CPP_MIN_LOG_LEVEL": "3"}
-    running = {
-        name: subprocess.Popen(
+
+    def run(name):
+        return subprocess.run(
             [sys.executable, __file__, name], env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        for name in CHECKS
-    }
+
+    names = GROUPS[sys.argv[1]] if len(sys.argv) > 1 else list(CHECKS)
     failed = []
-    for name, process in running.items():
-        output = process.communicate()[0]
-        print(f"== {name}\n{output.rstrip()}")
-        if process.returncode:
-            failed.append(name)
+    with ThreadPoolExecutor(PARALLEL) as pool:
+        for name, process in zip(names, pool.map(run, names)):
+            print(f"== {name}\n{process.stdout.rstrip()}", flush=True)
+            if process.returncode:
+                failed.append(name)
     print(f"{'失敗: ' + ', '.join(failed) if failed else 'すべて成功'}({time.time() - start:.0f} 秒)")
     return 1 if failed else 0
 

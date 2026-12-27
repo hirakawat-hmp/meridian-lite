@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::Golden;
+use common::{Golden, KINDS, TYPE_CASES, media};
 use meridian_core::{ChannelParams, Media};
 use ndarray::{Array, Array0, Array1, Array2, Array3, Ix4};
 
@@ -76,6 +76,45 @@ fn matches_meridian_on_sample_data() {
                 &params(&row(&alpha), &row(&ec), &row(&slope)),
                 &want.to_owned(),
             ));
+        }
+        println!("{name}: {worst:.1e}");
+    }
+}
+
+/// RF、オーガニック、Hill なしを含む、全種類の変換後の値。
+#[test]
+fn matches_meridian_on_all_types() {
+    for name in common::cases() {
+        let case = name.trim_end_matches("_geo").trim_end_matches("_nat");
+        if !TYPE_CASES.contains(&case) {
+            continue;
+        }
+        let mut z = Golden::open(&name);
+        let mut worst = 0.0_f64;
+        for (kind, suffix) in KINDS {
+            let Some(media) = media(&mut z, kind) else { continue };
+            let [alpha, ec, slope]: [Array2<f64>; 3] =
+                ["alpha", "ec", "slope"].map(|k| z.get(&format!("latent_{k}_{suffix}")));
+            let expected: Array<f64, Ix4> = z.get(&format!("{kind}_transformed"));
+            let n = media.output_len();
+            let mut out = [vec![f64::NAN; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+            for (i, want) in expected.outer_iter().enumerate() {
+                let row = |a: &Array2<f64>| a.row(i).to_vec();
+                let params = params(&row(&alpha), &row(&ec), &row(&slope));
+                let [h, dalpha, dec, dslope] = &mut out;
+                if media.is_reach_frequency() {
+                    media.hill_adstock(&params, h, [dalpha, dec, dslope], &mut Vec::new());
+                } else {
+                    media.adstock_hill(&params, h, dalpha);
+                }
+                let (g_len, t_len, _) = want.dim();
+                for ((g, t, m), &want) in want.indexed_iter() {
+                    let got = h[(m * g_len + g) * t_len + t];
+                    let error = if want == 0.0 { got.abs() } else { ((got - want) / want).abs() };
+                    assert!(error <= TOLERANCE, "{name} {kind} 点{i}: {got} != {want}");
+                    worst = worst.max(error);
+                }
+            }
         }
         println!("{name}: {worst:.1e}");
     }

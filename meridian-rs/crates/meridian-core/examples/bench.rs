@@ -1,4 +1,5 @@
-//! 付属データ(20地域 × 156週 × 4チャネル、316次元)で、対数密度と勾配1回の時間を測る。
+//! 対数密度と勾配1回の時間を測る。roi と coef は付属データ(20地域 × 156週 × 4チャネル、316次元)。
+//! large は、40地域 × 156週に全種類を足したもの。
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -9,7 +10,7 @@ use common::{Golden, build_model};
 use ndarray::Array2;
 
 fn main() {
-    for name in ["roi", "coef"] {
+    for name in ["roi", "coef", "large"] {
         let mut z = Golden::open(name);
         let model = build_model(&mut z);
         let x: Array2<f64> = z.get("x");
@@ -26,6 +27,7 @@ fn main() {
             })
             .collect();
         times.sort_by(f64::total_cmp);
-        println!("{name}: 最小 {:.1}us 中央値 {:.1}us", times[0], times[10]);
+        let dim = model.dim();
+        println!("{name}({dim} 次元): 最小 {:.1}us 中央値 {:.1}us", times[0], times[10]);
     }
 }
