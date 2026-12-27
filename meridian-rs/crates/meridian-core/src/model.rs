@@ -222,6 +222,22 @@ impl Model {
         self.dim
     }
 
+    /// 固定値も含めたパラメータの数。[`Self::constrain`] の出力の長さ
+    pub fn n_values(&self) -> usize {
+        self.priors.len()
+    }
+
+    /// 制約のない空間の点を、パラメータの値に直す。並びは本家と同じ。
+    pub fn constrain(&self, x: &[f64], out: &mut [f64]) {
+        let mut x = x.iter();
+        for (prior, out) in self.priors.iter().zip(out) {
+            *out = match prior {
+                Prior::Fixed(v) => *v,
+                prior => prior.eval(*x.next().unwrap()).value,
+            };
+        }
+    }
+
     pub fn workspace(&self) -> Workspace {
         let [n_geos, n_times, n_channels] = self.media.dims();
         let zeros = |n| vec![0.0; n];

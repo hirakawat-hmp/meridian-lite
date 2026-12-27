@@ -6,7 +6,9 @@
 mod media;
 mod model;
 mod prior;
+mod sample;
 
 pub use media::{ChannelParams, Media, MediaError};
 pub use model::{Inputs, Model, ModelError, Priors, Roi, Workspace};
 pub use prior::Prior;
+pub use sample::{ChainDraws, Monitor, SampleError, Settings, sample};

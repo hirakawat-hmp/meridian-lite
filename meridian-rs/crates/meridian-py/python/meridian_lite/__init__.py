@@ -7,9 +7,16 @@ SUPPORTED_MERIDIAN = ("2.3.0",)
 _original = None
 
 
-def install():
-    """これ以降に作るモデルの sample_posterior() を差し替える。"""
+def install(fallback="warn"):
+    """これ以降に作るモデルの sample_posterior() を差し替える。
+
+    Args:
+      fallback: Rust 版が対応していない設定のときの動き。"warn" は理由を警告して本家で計算し、
+        "error" は NotImplementedError を出す。
+    """
     global _original
+    if fallback not in ("warn", "error"):
+        raise ValueError(f'fallback は "warn" か "error" です: {fallback!r}')
     from meridian.model import posterior_sampler
     from meridian.version import __version__
 
@@ -20,6 +27,7 @@ def install():
         )
     from .sampler import FastPosteriorSampler
 
+    FastPosteriorSampler.fallback = fallback
     if posterior_sampler.PosteriorMCMCSampler is not FastPosteriorSampler:
         _original = posterior_sampler.PosteriorMCMCSampler
         posterior_sampler.PosteriorMCMCSampler = FastPosteriorSampler

@@ -1,0 +1,22 @@
+[package]
+name = "meridian-py"
+version = "0.0.0"
+description = "meridian-core と Python の境目"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# Python から読み込む拡張モジュールなので、Rust のテストは持たない。確認は golden/check_install.py
+test = false
+doctest = false
+
+[dependencies]
+meridian-core = { path = "../meridian-core" }
+numpy = "0.30.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"

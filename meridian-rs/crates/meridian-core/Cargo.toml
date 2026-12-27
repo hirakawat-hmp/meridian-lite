@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 libm = "0.2"
+nuts-rs = { version = "0.19.1", default-features = false }
 
 [dev-dependencies]
 ndarray = "0.17"

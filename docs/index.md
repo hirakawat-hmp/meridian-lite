@@ -1,6 +1,6 @@
 # meridian-lite
 
-Google の MMM ライブラリ [Meridian](https://github.com/google/meridian) の中核を、Rust と Blood で実装するプロジェクト。GPU なしでも速く、軽く動くことを目指す。
+Google の MMM ライブラリ [Meridian](https://github.com/google/meridian) の中核を、Rust で実装するプロジェクト。GPU なしでも速く、軽く動くことを目指す。
 
 ## 読む順番
 
@@ -17,7 +17,7 @@ Google の MMM ライブラリ [Meridian](https://github.com/google/meridian) �
 | `docs/` | このドキュメント。Markdown が原本 |
 | `meridian-rs/` | 中核と、Python との接続 |
 | `golden/` | 本家の環境と、照合用の正解データの書き出し |
-| `meridian-blood/` | Blood 版の対数密度と勾配 |
+| `meridian-blood/` | Blood で書くとどれくらい速いかを比べる実験 |
 
 ## ドキュメントの見かたと足しかた
 

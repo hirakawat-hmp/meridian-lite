@@ -6,9 +6,16 @@
 
 GPU を使わなくても、CPU だけで十分に速く、軽い MMM を作る。
 
+**最終的には、社員の PC で動くローカル MCP サーバーとして配る。** どのマシンでも動くことが条件になるので、次を優先する。
+
+- 本家、JAX、TensorFlow を配布物に入れない。
+- MCP の形式は、最後に改めて議論して決める。今の案は、`meridian-core` を直接使う Rust の実行ファイル1つ。相手の PC に Python が要らない。
+- Python から使う形は、本家のインターフェースのまま残す。MCP と Python は、同じ `meridian-core` の別の入口にする。
+- 遅い CPU、少ないコア、Windows でも測る。この Mac の数字だけで決めない。
+
 | 目的 | 測り方 | 本家の今の値(Apple M5 Pro、CPU) |
 |---|---|---|
-| 速い | ① `sample_posterior()` の実行時間<br>② 有効サンプル数(ESS)あたりの時間 | M5 で測る |
+| 速い | ① `sample_posterior()` の実行時間<br>② 有効サンプル数(ESS)あたりの時間 | ① 249 秒 ② 5.6 秒(1回だけの計測) |
 | 小さい | インストール後の大きさ | 約 2.0 GB(うち TensorFlow が 1.2 GB) |
 | メモリが少ない | プロセスの最大メモリ | import だけで 645 MB、推定で 1,077 MB |
 
@@ -42,7 +49,7 @@ GPU を使わなくても、CPU だけで十分に速く、軽い MMM を作る�
 
 ```python
 import meridian_lite
-meridian_lite.install()              # backend="blood" も選べる
+meridian_lite.install()
 
 from meridian.model import model     # ここから下は今までのコードのまま
 
@@ -79,28 +86,13 @@ flowchart TD
 flowchart TD
   PY["meridian_lite<br>Python パッケージ"] --> B["meridian-py<br>Python との境目"]
   B --> CORE["meridian-core<br>モデルと NUTS"]
-  B -.->|"選んだときだけ"| BL["meridian-blood<br>Blood 版の対数密度と勾配"]
-  BL --> CORE
 ```
 
 | 部品 | すること | しないこと |
 |---|---|---|
 | `meridian_lite`(Python) | `install()`、対応している設定かの判定、事前分布の読み取り、本家への切り替え | 数値計算 |
-| `meridian-py`(Rust) | NumPy 配列と Rust の変換、エラーの変換、バックエンドの選択 | モデルの計算、設定の判定 |
-| `meridian-core`(Rust) | データの型、対数密度、勾配、NUTS | Python と Blood のことは知らない |
-| `meridian-blood`(Blood + 薄い Rust) | 対数密度と勾配を Blood で計算し、`meridian-core` の約束に合わせて渡す | NUTS、Python との接続 |
-
-**NUTS は、計算の中身が Rust か Blood かを知らない。** 次の約束だけを頼りに動くので、Rust 版と Blood 版を同じ条件で比べられる。
-
-```rust
-/// 1つのチェーンが1つ持つ。作業用の配列を中に持てるよう &mut self にする。
-pub trait LogDensity: Send {
-    /// 変換後(制約なし)の空間での次元
-    fn dim(&self) -> usize;
-    /// 対数密度を返し、勾配を grad に書く
-    fn logp_and_grad(&mut self, x: &[f64], grad: &mut [f64]) -> Result<f64, DensityError>;
-}
-```
+| `meridian-py`(Rust) | NumPy 配列と Rust の変換、エラーの変換 | モデルの計算、設定の判定 |
+| `meridian-core`(Rust) | データの型、対数密度、勾配、NUTS | Python のことは知らない |
 
 ## ディレクトリ
 
@@ -111,10 +103,7 @@ meridian-lite/
 │   ├── meridian-core/       モデルと NUTS
 │   └── meridian-py/         PyO3 + maturin
 │       └── python/meridian_lite/
-├── meridian-blood/          1つの crate
-│   ├── build.rs             Blood を静的ライブラリにする
-│   ├── src/lib.rs           Blood を呼ぶ薄い Rust
-│   └── kern/                Blood のコード
+├── meridian-blood/          速さを比べる実験。配布物には入れない
 ├── golden/                  本家から正解データを書き出すスクリプト
 └── docs/
 ```
@@ -127,19 +116,21 @@ meridian-lite/
 2. `ModelContext` の配列と、事前分布の種類と値を取り出す。
 3. 配列を f64 で `meridian-py` に渡す。
 4. Rust が Python の GIL を離し、チェーンを並列に動かす。
-5. パラメータのサンプルと、NUTS の記録(発散、採択率など)を配列で返す。
+5. パラメータのサンプルと、NUTS の記録(発散、歩幅、勾配の回数、対数密度)を配列で返す。
 6. 本家の後処理で残りの値を求め、同じ形の `inference_data` にする。
 
 Python と Rust の行き来は、推定1回につきほぼ1往復にする。例外は進み具合の通知と中断の確認だけ。
 
 ## 最初に対応する範囲
 
+M5 の時点の範囲。リーチとフリークエンシー、オーガニック、広告以外の施策は**普段の案件で必ず使う**ので、続く M6 で対応する。全国モデルと、[フルファネル](roadmap.md#フルファネル)に要る「Hill なし」も M6 に入れる。それまでは配布しない。
+
 | 項目 | 対応する | 本家で計算する |
 |---|---|---|
-| データ | 地域別の広告と統制変数 | リーチとフリークエンシー、オーガニック、広告以外の施策 |
+| データ | 地域別の広告と統制変数 | リーチとフリークエンシー、オーガニック、広告以外の施策、全国モデル |
 | 広告の事前分布 | ROI、係数 | mROI、貢献度 |
 | 分布の種類 | 対数正規、正規、半正規、一様、切断正規、固定値 | それ以外 |
-| 広告の変換 | 幾何減衰、Hill | ほかの減衰、Hill を先にかける設定 |
+| 広告の変換 | 幾何減衰、Hill | ほかの減衰、Hill なし、Hill を先にかける設定 |
 | 地域効果 | 対数正規 | 正規 |
 | そのほか | | ホールドアウト、較正期間、時間で変わる広告効果、ベースラインの制約 |
 | `sample_posterior` の引数 | チェーン数、各段階の回数、`seed`、`max_tree_depth`、`progress_callback` | `current_state`、`dual_averaging_kwargs` など |
@@ -149,15 +140,19 @@ Python と Rust の行き来は、推定1回につきほぼ1往復にする。�
 ## 本家と違うところ
 
 - 同じ `seed` でも、サンプルは一致しない。分布として合うことを確かめる。
+- 記録のうち `trace` の採択率(`accept_ratio`、`is_accepted`)は入らない。`sample_stats` は本家と同じ項目がそろう。
+- 歩幅はチェーンごとに調整する。本家は全チェーン共通。
 - 計算は f64 だけ。本家も既定は f64 なので普段は同じ。本家を f32 に切り替えた場合、受け取る配列は f32 の精度になる。
 - 本家の非公開メソッドにも頼るので、更新で壊れうる。確認した版(最初は 2.3.0)以外では、`install()` がエラーにする。
 
-## Blood を呼ぶときの決まり
+## Blood は比較の実験だけに使う
 
-- 境目は数と配列だけにし、構造体は渡さない。
-- 呼び出しのたびに失敗の記録を確かめる。Blood は失敗すると 0 を返すため、見落とすと正しい値に見える。
-- Rust が作ったスレッドから呼ぶので、開始と終了を Blood の実行部に知らせる。
-- 配布用の既定のビルドには Blood を含めない。含める場合も、使う人の環境に Blood は要らない形にする。
+`meridian-blood` は、対数密度と勾配を Blood で書くとどれくらい速いかを、本家、Rust と比べるためのもの。
+
+- Python 版にも MCP にも入れない。ほかの crate からも使わない。
+- 正解データと、測る点は Rust 版と同じにする。
+- 速い書き方が見つかったら、Rust に取り込む。
+- 製品に入れるかは、Blood が v1 になってから考える。
 
 ## 決まったことと未決のこと
 
@@ -167,18 +162,17 @@ Python と Rust の行き来は、推定1回につきほぼ1往復にする。�
 - Rust は、コアと Python との接続で crate を分ける。
 - 目的は、CPU での速さ、小ささ、メモリの少なさ。
 - 速さは、実行時間と、有効サンプル数あたりの時間の2つで見る。
-- `meridian-blood` も作る。
+- Blood は速さを比べる実験だけに使い、Python 版にも MCP にも入れない。入れるかは v1 になってから考える。
 
 確認が要る案:
 
 | 案 | 理由 |
 |---|---|
 | 差し替え → 単体の2段階で作る | 正しさを確かめやすい順。小ささとメモリの目的は、単体で果たす |
-| Blood の範囲は対数密度と勾配だけ | 言語の差を同じ条件で比べられる。互換性のない更新の影響も狭い |
-| Blood から Python への直接の接続は作らない | 手で書く変換が増えるだけで、利点が少ない |
+| Blood で書くのは対数密度と勾配だけ | 時間の大半を占める部分で、同じ条件で比べられる |
 | Blood を 0.0.25 に上げてから書く | コードがない今が一番楽 |
 
 作りながら確かめること:
 
-- NUTS は、まず `nuts-rs` を使う([理由と、調整できるところ](meridian/sampling.md#nuts-は自作するか))。必要な記録が取れるかは M4 で試す。
+- NUTS は、まず `nuts-rs` を使う([理由と、調整できるところ](meridian/sampling.md#nuts-は自作するか))。採択率のほかは、必要な記録が取れた。
 - 本家の後処理にかかる時間。
