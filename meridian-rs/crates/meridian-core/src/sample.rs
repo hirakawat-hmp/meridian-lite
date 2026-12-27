@@ -119,6 +119,9 @@ fn run_chain(
         ..Default::default()
     };
     nuts.adapt_options.step_size_settings.target_accept = s.target_accept;
+    // 質量行列。組み替えた座標では、本家と同じく、サンプルの分散だけから決めるほうがよく混ざる。
+    // 元の座標の細長い谷では、勾配の分散も使う既定のほうがよい
+    nuts.adapt_options.mass_matrix_options.use_grad_based_estimate = !model.is_centered();
     let error = |e: &dyn fmt::Display| SampleError::Sampler(format!("{e:#}"));
 
     let mut rng = StdRng::seed_from_u64(s.seed);
@@ -130,13 +133,14 @@ fn run_chain(
     let usable = (0..100).any(|_| {
         // 本家と同じ範囲
         x.fill_with(|| rng.random_range(-2.0..2.0));
-        model.logp_and_grad(&mut ws, &x, &mut grad).is_finite()
+        model.sampling_logp_and_grad(&mut ws, &x, &mut grad).is_finite()
             && grad.iter().all(|g| g.is_finite())
     });
     if !usable {
         return Err(SampleError::Init);
     }
 
+    let mut original = vec![0.0; model.dim()];
     let math = CpuMath::new(Density { model, ws: model.workspace() });
     let mut sampler = nuts.new_chain(chain, math, &mut rng).map_err(|e| error(&e))?;
     sampler.set_position(&x).map_err(|e| error(&e))?;
@@ -152,8 +156,10 @@ fn run_chain(
         let (x, info) = sampler.draw().map_err(|e| error(&e))?;
         monitor.divergences.fetch_add(usize::from(info.diverging), Relaxed);
         monitor.draws.fetch_add(1, Relaxed);
-        model.constrain(&x, values);
-        out.logp.push(model.logp_and_grad(&mut ws, &x, &mut grad));
+        // 返す値と対数密度は、本家と同じ座標で求める
+        model.to_original(&mut ws, &x, &mut original);
+        model.constrain(&original, values);
+        out.logp.push(model.logp_and_grad(&mut ws, &original, &mut grad));
         out.diverging.push(info.diverging);
         out.n_steps.push(info.num_steps);
         out.step_size.push(info.step_size);
@@ -200,7 +206,7 @@ impl CpuLogpFunc for Density<'_> {
     }
 
     fn logp(&mut self, x: &[f64], grad: &mut [f64]) -> Result<f64, NotFinite> {
-        let logp = self.model.logp_and_grad(&mut self.ws, x, grad);
+        let logp = self.model.sampling_logp_and_grad(&mut self.ws, x, grad);
         if logp.is_finite() { Ok(logp) } else { Err(NotFinite) }
     }
 

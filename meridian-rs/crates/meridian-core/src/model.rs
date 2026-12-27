@@ -108,6 +108,9 @@ struct Linear {
     z: usize,
     stride: usize,
     solve: Option<Solve>,
+    /// `[地域]` 粗い回帰で見積もった、地域の係数の (中心, 精度)。NUTS の座標で z を替えるときに使う。
+    /// 空なら替えない
+    rough: Vec<(f64, f64)>,
 }
 
 /// 貢献度から平均を解くための定数
@@ -136,6 +139,12 @@ pub struct Model {
     dims: [usize; 2],
     dim: usize,
     constant: f64,
+    /// NUTS が動く座標で、ノットと地域差を組み替えるか
+    centered: bool,
+    /// 事前分布と同じ並びで、NUTS の座標と元の座標で値が違う要素
+    recoded: Vec<bool>,
+    /// `[統制変数と施策][地域]` `data` の時間の平均
+    data_means: Vec<f64>,
 }
 
 /// 計算中に使う配列。1チェーンに1つ用意し、使い回す。
@@ -163,7 +172,10 @@ pub struct Workspace {
     linear_mean: Vec<f64>,
     mu: Vec<f64>,
     dmu: Vec<f64>,
+    /// `[地域][時間]`
     residual: Vec<f64>,
+    /// `[地域]` 組み替えで使う、広告と統制変数などの寄与の時間の平均
+    level: Vec<f64>,
 }
 
 impl Model {
@@ -297,6 +309,7 @@ impl Model {
             z: z + c,
             stride: n_controls,
             solve: None,
+            rough: Vec::new(),
         }));
         if let Some(t) = inputs.non_media {
             let n = t.effect.len();
@@ -325,12 +338,45 @@ impl Model {
                         Some(Solve { total, per_geo, sum })
                     }
                 };
-                linear.push(Linear { effect: effect + c, xi: xi + c, z: z + c, stride: n, solve });
+                let rough = Vec::new();
+                linear.push(Linear {
+                    effect: effect + c,
+                    xi: xi + c,
+                    z: z + c,
+                    stride: n,
+                    solve,
+                    rough,
+                });
             }
             data.extend(values);
         }
         require(priors.iter().all(Prior::is_valid), "priors")?;
+        // 組み替えは、ノットと地域差の事前分布が幅の広い正規分布で、ノットの重みの合計が 1 のときだけ。
+        // 幅が狭いと、値そのものが事前分布で決まるので、組み替えるとかえって相関が増える
+        let broad = |p: &Prior| matches!(*p, Prior::Normal { scale, .. } if scale >= 1.0);
+        let centered = priors[at.knots.clone()].iter().all(broad)
+            && priors[at.tau..at.tau + n_geos - 1].iter().all(broad)
+            && knots.iter().all(|&(_, w0, w1)| (w0 + w1 - 1.0).abs() < 1e-9);
+        // ノットを組み替えられないモデルでは、z も替えない(細長い谷が残ると、速くならない)。
+        // 貢献度から平均を解く施策は、平均が z によるので、どのモデルでも替えない
+        if centered && !normal {
+            rough_regression(inputs.kpi, &data, &mut linear, n_geos);
+        }
+        // NUTS の座標と元の座標で値が違う要素。どれも固定値でない正規分布なので、座標がそのまま値になる
+        let mut recoded = vec![false; priors.len()];
+        if centered {
+            recoded[at.knots.clone()].fill(true);
+            recoded[at.tau..at.tau + n_geos - 1].fill(true);
+        }
+        for l in linear.iter().filter(|l| !l.rough.is_empty()) {
+            (0..n_geos).for_each(|g| recoded[l.z + g * l.stride] = true);
+        }
+        let data_means =
+            data.chunks_exact(n_times).map(|v| v.iter().sum::<f64>() / n_times as f64).collect();
         Ok(Self {
+            centered,
+            recoded,
+            data_means,
             kpi: inputs.kpi.to_vec(),
             media,
             channels,
@@ -346,6 +392,11 @@ impl Model {
             at,
             dims: [n_geos, n_times],
         })
+    }
+
+    /// NUTS の座標で、ノットと地域差を組み替えているか
+    pub(crate) fn is_centered(&self) -> bool {
+        self.centered
     }
 
     /// 推定するパラメータの数
@@ -392,7 +443,8 @@ impl Model {
             linear_mean: zeros(self.linear.len()),
             mu: zeros(n_times),
             dmu: zeros(n_times),
-            residual: zeros(n_times),
+            residual: zeros(n_geos * n_times),
+            level: zeros(n_geos),
         }
     }
 
@@ -401,6 +453,46 @@ impl Model {
     /// # Panics
     /// `x` か `grad` の長さが [`Self::dim`] と違うとき。
     pub fn logp_and_grad(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.evaluate(ws, x, grad, false)
+    }
+
+    /// NUTS が動く座標 `y` での対数密度と勾配。[`Self::logp_and_grad`] の座標から、次の2つを替える。
+    ///
+    /// **ノットと地域差。** 切片や地域差は、広告や統制変数の寄与と打ち消し合い、事後分布が細長い谷に
+    /// なる。地域 g の寄与の時間の平均を m_g として、ノット b と地域差 τ(基準の地域は 0)の代わりに、
+    /// b + (τ + m) の全地域平均と、(τ_g + m_g) - m_基準 を動かす。
+    ///
+    /// **統制変数の地域差。** 地域の係数 γ + ξ z がデータでよく決まると、γ、ξ、z が強く相関する。
+    /// 粗い回帰で見積もった係数の中心 c と精度 p を使い、z の代わりに
+    /// w = (z - ξ p (c - γ) / (1 + ξ² p)) √(1 + ξ² p) を動かす。w の事後分布は、ξ が大きくても
+    /// 小さくても、幅がほぼ 1 になる。
+    ///
+    /// どちらの変換も三角行列なので、ヤコビアンは対角の積だけ。返す値は、[`Self::to_original`] した点の
+    /// [`Self::logp_and_grad`] に、その対数 -Σ ln(1 + ξ² p) / 2 を足したもの。
+    /// 組み替えが使えないモデル(ノットや地域差の事前分布が、幅の広い正規分布でないなど)では、
+    /// `y` は元の座標そのもの。
+    ///
+    /// # Panics
+    /// `y` か `grad` の長さが [`Self::dim`] と違うとき。
+    pub fn sampling_logp_and_grad(&self, ws: &mut Workspace, y: &[f64], grad: &mut [f64]) -> f64 {
+        self.evaluate(ws, y, grad, true)
+    }
+
+    /// NUTS が動く座標の点を、[`Self::logp_and_grad`] の座標に戻して `x` に書く。
+    ///
+    /// # Panics
+    /// `y` か `x` の長さが [`Self::dim`] と違うとき。
+    pub fn to_original(&self, ws: &mut Workspace, y: &[f64], x: &mut [f64]) {
+        // `x` は勾配の置き場に使ってから、上書きする
+        self.evaluate(ws, y, x, true);
+        let free = self.priors.iter().zip(&self.recoded).zip(&ws.values);
+        let free = free.filter(|((p, _), _)| !matches!(p, Prior::Fixed(_)));
+        for ((x, y), ((_, &recoded), value)) in x.iter_mut().zip(y).zip(free) {
+            *x = if recoded { *value } else { *y };
+        }
+    }
+
+    fn evaluate(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64], sampling: bool) -> f64 {
         assert_eq!(x.len(), self.dim);
         assert_eq!(grad.len(), self.dim);
         let [n_geos, n_times] = self.dims;
@@ -408,18 +500,27 @@ impl Model {
         let normal = n_geos == 1;
         let at = &self.at;
 
+        let centered = sampling && self.centered;
+        let n_knots = at.knots.len();
+        let taus = at.tau..at.tau + n_geos - 1;
+
         let mut logp = self.constant;
         let mut free = x.iter().zip(grad.iter_mut());
-        for ((prior, value), dvalue) in self.priors.iter().zip(&mut ws.values).zip(&mut ws.dvalues)
-        {
+        let slots = self.priors.iter().zip(&mut ws.values).zip(&mut ws.dvalues);
+        for (i, ((prior, value), dvalue)) in slots.enumerate() {
             if let Prior::Fixed(v) = *prior {
                 *value = v;
             } else {
                 let (u, grad) = free.next().unwrap();
-                let e = prior.eval(*u);
-                (*value, *dvalue) = (e.value, e.dvalue);
-                logp += e.logp;
-                *grad = e.dlogp;
+                if sampling && self.recoded[i] {
+                    // 元の値はほかのパラメータが決まってから求め、事前分布もそのときに足す
+                    (*value, *dvalue, *grad) = (*u, 1.0, 0.0);
+                } else {
+                    let e = prior.eval(*u);
+                    (*value, *dvalue) = (e.value, e.dvalue);
+                    logp += e.logp;
+                    *grad = e.dlogp;
+                }
             }
         }
         let v = &ws.values;
@@ -463,7 +564,8 @@ impl Model {
                 }
                 None => {
                     // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
-                    let factor = if c.hill { -v[c.slope] / v[c.ec] } else { 0.0 };
+                    let p = &ws.params[j];
+                    let factor = if c.hill { -p.slope / p.ec } else { 0.0 };
                     [h, dh, factor * (h - hh), 0.0]
                 }
             }
@@ -544,6 +646,60 @@ impl Model {
             };
         }
 
+        // 地域 g の地域差がある位置。基準の地域にはない
+        let tau_index = |g: usize| {
+            (g != self.baseline_geo).then(|| at.tau + g - usize::from(g > self.baseline_geo))
+        };
+
+        // 組み替えた座標から、統制変数の z の元の値を求める
+        if sampling {
+            for l in &self.linear {
+                let (gamma, xi) = (ws.values[l.effect], ws.values[l.xi]);
+                for (g, &(center, p)) in l.rough.iter().enumerate() {
+                    let q = 1.0 + xi * xi * p;
+                    let z = &mut ws.values[l.z + g * l.stride];
+                    *z = xi * p * (center - gamma) / q + *z / q.sqrt();
+                    let e = self.priors[l.z + g * l.stride].eval(*z);
+                    logp += e.logp - 0.5 * q.ln();
+                }
+            }
+        }
+        let v = &ws.values;
+
+        // 組み替えた座標から、ノットと地域差の元の値を求める
+        if centered {
+            for (g, level) in ws.level.iter_mut().enumerate() {
+                let media: f64 = (0..self.channels.len())
+                    .map(|j| {
+                        let i = (j * n_geos + g) * n_times;
+                        ws.beta[j * n_geos + g] * ws.h[i..i + n_times].iter().sum::<f64>()
+                    })
+                    .sum();
+                let linear: f64 = (self.linear.iter().zip(&ws.linear_mean).enumerate())
+                    .map(|(i, (l, mean))| {
+                        (mean + v[l.xi] * v[l.z + g * l.stride]) * self.data_means[i * n_geos + g]
+                    })
+                    .sum();
+                *level = media / n_times as f64 + linear;
+            }
+            let base = ws.level[self.baseline_geo];
+            let mean_tau = ws.values[taus.clone()].iter().sum::<f64>() / n_geos as f64;
+            for g in 0..n_geos {
+                if let Some(i) = tau_index(g) {
+                    ws.values[i] += base - ws.level[g];
+                }
+            }
+            for value in &mut ws.values[..n_knots] {
+                *value -= base + mean_tau;
+            }
+            for i in (0..n_knots).chain(taus.clone()) {
+                let e = self.priors[i].eval(ws.values[i]);
+                logp += e.logp;
+                adjoint[i] = e.dlogp;
+            }
+        }
+        let v = &ws.values;
+
         for (mu, &(k, w0, w1)) in ws.mu.iter_mut().zip(&self.knots) {
             *mu = w0 * v[k] + if w1 != 0.0 { w1 * v[k + 1] } else { 0.0 };
         }
@@ -554,10 +710,9 @@ impl Model {
         let precision = 1.0 / (sigma * sigma);
         let mut squares = 0.0;
         for g in 0..n_geos {
-            let tau_at =
-                (g != self.baseline_geo).then(|| at.tau + g - usize::from(g > self.baseline_geo));
+            let tau_at = tau_index(g);
             let tau = tau_at.map_or(0.0, |i| v[i]);
-            let r = &mut ws.residual[..];
+            let r = &mut ws.residual[series(g)];
             for ((r, y), mu) in r.iter_mut().zip(&self.kpi[series(g)]).zip(&ws.mu) {
                 *r = y - tau - mu;
             }
@@ -574,9 +729,33 @@ impl Model {
             let (sum, square) = sum_and_square(r);
             squares += square;
             if let Some(i) = tau_at {
-                adjoint[i] = sum * precision;
+                adjoint[i] += sum * precision;
             }
             ws.dmu.iter_mut().zip(&*r).for_each(|(d, r)| *d += r);
+        }
+        for (d, &(k, w0, w1)) in ws.dmu.iter().zip(&self.knots) {
+            adjoint[at.knots.start + k] += d * precision * w0;
+            if w1 != 0.0 {
+                adjoint[at.knots.start + k + 1] += d * precision * w1;
+            }
+        }
+        if centered {
+            // ここまでで、ノットと地域差の元の値への勾配がそろった。座標への勾配に直し、
+            // m_g を通る分は、重み w_g を予測値への勾配に足して、下の逆向きの計算にまとめる
+            let knots: f64 = adjoint[..n_knots].iter().sum();
+            let others: f64 = adjoint[taus.clone()].iter().sum();
+            for g in 0..n_geos {
+                let w = tau_index(g).map_or(others - knots, |i| -adjoint[i]);
+                let add = w / (n_times as f64 * precision);
+                ws.residual[series(g)].iter_mut().for_each(|r| *r += add);
+            }
+            for a in &mut adjoint[taus.clone()] {
+                *a -= knots / n_geos as f64;
+            }
+        }
+        for g in 0..n_geos {
+            let r = &ws.residual[series(g)];
+            let data = |i: usize| &self.data[(i * n_geos + g) * n_times..][..n_times];
             for (j, c) in self.channels.iter().enumerate() {
                 let [h, a, e, s] = moments(j, g, r);
                 let beta = ws.beta[j * n_geos + g] * precision;
@@ -600,12 +779,6 @@ impl Model {
         }
         logp -= cells as f64 * sigma.ln() + 0.5 * squares * precision;
         adjoint[at.sigma] = (squares * precision - cells as f64) / sigma;
-        for (d, &(k, w0, w1)) in ws.dmu.iter().zip(&self.knots) {
-            adjoint[at.knots.start + k] += d * precision * w0;
-            if w1 != 0.0 {
-                adjoint[at.knots.start + k + 1] += d * precision * w1;
-            }
-        }
         // 平均への勾配を、平均を決めるパラメータに配る
         for (j, c) in self.channels.iter().enumerate() {
             let s = ws.mean_adjoint[j];
@@ -647,6 +820,24 @@ impl Model {
             }
         }
 
+        // 値への勾配を、組み替えた座標への勾配に直す
+        if sampling {
+            for l in &self.linear {
+                let (gamma, xi) = (v[l.effect], v[l.xi]);
+                for (g, &(center, p)) in l.rough.iter().enumerate() {
+                    let at_z = l.z + g * l.stride;
+                    let (q, z) = (1.0 + xi * xi * p, v[at_z]);
+                    let a = adjoint[at_z] + self.priors[at_z].eval(z).dlogp;
+                    // w / √q
+                    let own = z - xi * p * (center - gamma) / q;
+                    let dz_dxi = p * (center - gamma) * (2.0 - q) / (q * q) - own * xi * p / q;
+                    adjoint[at_z] = a / q.sqrt();
+                    adjoint[l.effect] -= a * xi * p / q;
+                    adjoint[l.xi] += a * dz_dxi - xi * p / q;
+                }
+            }
+        }
+
         let free = self.priors.iter().zip(&*adjoint).zip(&ws.dvalues);
         let free = free.filter(|((p, _), _)| !matches!(p, Prior::Fixed(_)));
         for (grad, ((_, a), d)) in grad.iter_mut().zip(free) {
@@ -674,6 +865,45 @@ fn interpolation(
             }
         })
         .collect()
+}
+
+/// 広告を無視した粗い回帰で、地域ごとの係数の中心と精度を見積もる。
+///
+/// KPI と列から地域の平均と時点の平均を引き、地域と列ごとに単回帰する。事後分布は変えないので、
+/// 見積もりがずれても、NUTS の効率が落ちるだけ。
+fn rough_regression(kpi: &[f64], data: &[f64], linear: &mut [Linear], n_geos: usize) {
+    if linear.iter().all(|l| l.solve.is_some()) {
+        return;
+    }
+    let (cells, n_times) = (kpi.len(), kpi.len() / n_geos);
+    let demean = |v: &[f64]| {
+        let geo: Vec<f64> =
+            v.chunks_exact(n_times).map(|v| v.iter().sum::<f64>() / n_times as f64).collect();
+        let time: Vec<f64> = (0..n_times)
+            .map(|t| v.iter().skip(t).step_by(n_times).sum::<f64>() / n_geos as f64)
+            .collect();
+        let all = geo.iter().sum::<f64>() / n_geos as f64;
+        (0..cells).map(|i| v[i] - geo[i / n_times] - time[i % n_times] + all).collect::<Vec<_>>()
+    };
+    let y = demean(kpi);
+    let mut residual = y.clone();
+    for (i, l) in linear.iter_mut().enumerate().filter(|(_, l)| l.solve.is_none()) {
+        let x = demean(&data[i * cells..][..cells]);
+        for g in 0..n_geos {
+            let cell = g * n_times..(g + 1) * n_times;
+            let (x, y) = (&x[cell.clone()], &y[cell.clone()]);
+            let square = dot(x, x);
+            // 動きのない列は、替えない
+            let center = if square > 1e-12 { dot(x, y) / square } else { 0.0 };
+            l.rough.push((center, if square > 1e-12 { square } else { 0.0 }));
+            subtract(&mut residual[cell], center, x);
+        }
+    }
+    // Σx² を残差の分散で割ると、精度になる
+    let variance = dot(&residual, &residual) / cells as f64;
+    for (_, p) in linear.iter_mut().flat_map(|l| &mut l.rough) {
+        *p = if variance > 1e-12 { *p / variance } else { 0.0 };
+    }
 }
 
 fn subtract(r: &mut [f64], scale: f64, x: &[f64]) {
