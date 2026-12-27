@@ -56,9 +56,7 @@ impl Media {
         n_times: usize,
         max_lag: usize,
     ) -> Result<Self, MediaError> {
-        let len = n_geos
-            .checked_mul(n_media_times)
-            .and_then(|n| n.checked_mul(n_channels));
+        let len = n_geos.checked_mul(n_media_times).and_then(|n| n.checked_mul(n_channels));
         if n_times == 0 || values.is_empty() || len != Some(values.len()) {
             return Err(MediaError::Shape);
         }
@@ -79,13 +77,12 @@ impl Media {
                 *v = values[(g * n_media_times + n_media_times - used + k) * n_channels + m];
             }
         }
-        Ok(Self {
-            n_geos,
-            n_times,
-            n_channels,
-            window,
-            padded,
-        })
+        Ok(Self { n_geos, n_times, n_channels, window, padded })
+    }
+
+    /// 地域、KPI の期間、チャネルの数。
+    pub fn dims(&self) -> [usize; 3] {
+        [self.n_geos, self.n_times, self.n_channels]
     }
 
     /// 出力の長さ。
@@ -93,50 +90,96 @@ impl Media {
         self.n_channels * self.n_geos * self.n_times
     }
 
-    /// Adstock と Hill をかけ、`[チャネル][地域][時間]` の順で `out` に書く。
+    /// Adstock と Hill をかけた値 `h` と、その α での微分 `dh` を、`[チャネル][地域][時間]` の順で書く。
     ///
     /// # Panics
-    /// `params` の数がチャネル数と、`out` の長さが [`Self::output_len`] と違うとき。
-    pub fn adstock_hill(&self, params: &[ChannelParams], out: &mut [f64]) {
+    /// `params` の数や、出力の長さが合わないとき。
+    pub fn adstock_hill(&self, params: &[ChannelParams], h: &mut [f64], dh: &mut [f64]) {
         assert_eq!(params.len(), self.n_channels);
-        assert_eq!(out.len(), self.output_len());
+        assert_eq!(h.len(), self.output_len());
+        assert_eq!(dh.len(), self.output_len());
         let row = self.window - 1 + self.n_times;
-        let inputs = self.padded.chunks_exact(self.n_geos * row);
-        let outputs = out.chunks_exact_mut(self.n_geos * self.n_times);
-        for ((p, input), output) in params.iter().zip(inputs).zip(outputs) {
-            let norm: f64 = powers(p.alpha).take(self.window).sum();
-            for (x, y) in input
-                .chunks_exact(row)
-                .zip(output.chunks_exact_mut(self.n_times))
-            {
-                y.fill(0.0);
-                for (lag, w) in powers(p.alpha).take(self.window).enumerate() {
-                    let w = w / norm;
-                    for (y, x) in y.iter_mut().zip(&x[self.window - 1 - lag..]) {
-                        *y += w * x;
-                    }
-                }
-                hill(y, p.ec, p.slope);
-            }
+        for (i, x) in self.padded.chunks_exact(row).enumerate() {
+            let range = i * self.n_times..(i + 1) * self.n_times;
+            let p = &params[i / self.n_geos];
+            channel(x, self.window, p, &mut h[range.clone()], &mut dh[range]);
         }
     }
 }
 
-/// 1, α, α², …
-fn powers(alpha: f64) -> impl Iterator<Item = f64> {
-    std::iter::successors(Some(1.0), move |w| Some(w * alpha))
+pub(crate) const LANES: usize = 8;
+
+/// 1地域1チャネル分。
+fn channel(x: &[f64], window: usize, p: &ChannelParams, h: &mut [f64], dh: &mut [f64]) {
+    // ホーナー法で Σ α^l と、その微分を求める。
+    let (mut norm, mut dnorm) = (0.0, 0.0);
+    for _ in 0..window {
+        dnorm = dnorm * p.alpha + norm;
+        norm = norm * p.alpha + 1.0;
+    }
+    let c = Curve {
+        window,
+        alpha: p.alpha,
+        inv: 1.0 / norm,
+        ratio: dnorm / norm,
+        slope: p.slope,
+        ec: if p.slope == 1.0 { p.ec } else { p.ec.powf(p.slope) },
+    };
+    let (blocks, rest) = h.as_chunks_mut::<LANES>();
+    let (dblocks, drest) = dh.as_chunks_mut::<LANES>();
+    let done = blocks.len() * LANES;
+    for (i, (h, dh)) in blocks.iter_mut().zip(dblocks).enumerate() {
+        c.block(&x[i * LANES..], h, dh);
+    }
+    for (i, (h, dh)) in rest.iter_mut().zip(drest).enumerate() {
+        c.block(&x[done + i..], std::array::from_mut(h), std::array::from_mut(dh));
+    }
 }
 
-fn hill(y: &mut [f64], ec: f64, slope: f64) {
-    if slope == 1.0 {
-        // 既定の傾き。重いべき乗を省く。
-        y.iter_mut().for_each(|a| *a /= *a + ec);
-    } else {
-        let ec = ec.powf(slope);
-        y.iter_mut().for_each(|a| {
-            let p = a.powf(slope);
-            *a = p / (p + ec);
-        });
+struct Curve {
+    window: usize,
+    alpha: f64,
+    inv: f64,
+    ratio: f64,
+    slope: f64,
+    ec: f64,
+}
+
+impl Curve {
+    /// 連続する N 時点をまとめて計算する。
+    #[inline(always)]
+    fn block<const N: usize>(&self, x: &[f64], h: &mut [f64; N], dh: &mut [f64; N]) {
+        let (mut a, mut da) = ([0.0; N], [0.0; N]);
+        // 一番古い期間から順に足す
+        for x in x[..self.window + N - 1].windows(N) {
+            for k in 0..N {
+                da[k] = da[k] * self.alpha + a[k];
+                a[k] = a[k] * self.alpha + x[k];
+            }
+        }
+        for k in 0..N {
+            a[k] *= self.inv;
+            da[k] = da[k] * self.inv - self.ratio * a[k];
+        }
+        if self.slope == 1.0 {
+            // 既定の傾き。重いべき乗を省く。
+            for k in 0..N {
+                let r = 1.0 / (a[k] + self.ec);
+                h[k] = a[k] * r;
+                dh[k] = self.ec * r * r * da[k];
+            }
+        } else {
+            for k in 0..N {
+                // a = 0 なら過去の広告もすべて 0 なので、微分も 0
+                (h[k], dh[k]) = if a[k] > 0.0 {
+                    let power = a[k].powf(self.slope);
+                    let h = power / (power + self.ec);
+                    (h, self.slope * h * (1.0 - h) / a[k] * da[k])
+                } else {
+                    (0.0, 0.0)
+                };
+            }
+        }
     }
 }
 
@@ -152,9 +195,6 @@ mod tests {
         assert_eq!(new(&[1.0; 6], [1, 6, 1], 0), MediaError::Shape);
         assert_eq!(new(&[1.0; 6], [1, 6, 1], 7), MediaError::TooFewMediaTimes);
         assert_eq!(new(&[1.0, -1.0], [1, 2, 1], 2), MediaError::InvalidValue);
-        assert_eq!(
-            new(&[1.0, f64::NAN], [1, 2, 1], 2),
-            MediaError::InvalidValue
-        );
+        assert_eq!(new(&[1.0, f64::NAN], [1, 2, 1], 2), MediaError::InvalidValue);
     }
 }

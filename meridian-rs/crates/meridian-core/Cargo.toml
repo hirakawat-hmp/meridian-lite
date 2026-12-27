@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+libm = "0.2"
+
 [dev-dependencies]
 ndarray = "0.17"
 ndarray-npy = "0.11"
