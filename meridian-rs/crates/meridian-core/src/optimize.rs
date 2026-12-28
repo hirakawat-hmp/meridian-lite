@@ -109,6 +109,18 @@ pub struct Optimization {
     /// `[有料の RF]` 反応曲線のフリークエンシー。[`Selection::frequency`] に渡す。
     /// `max_frequency` を指定しても、本家と同じくデータの最大まで探した値
     pub curve_frequency: Option<Vec<f64>>,
+    /// ここから下は、条件の記録。反応曲線とレポートを、同じ条件で作るため
+    pub scenario: Scenario,
+    /// `[有料のチャネル]` 費用の下限
+    pub spend_lower: Vec<f64>,
+    /// `[有料のチャネル]` 費用の上限
+    pub spend_upper: Vec<f64>,
+    /// 選んだ地域の番号
+    pub geos: Vec<usize>,
+    /// 選んだ期間の番号
+    pub times: Vec<usize>,
+    /// 成果でなく KPI で見たか
+    pub kpi: bool,
 }
 
 /// NumPy の `round(x, -桁)` と同じ
@@ -272,6 +284,12 @@ impl Analysis<'_> {
             optimal_frequency: frequency,
             curve_multipliers,
             curve_frequency,
+            scenario: options.scenario,
+            spend_lower: lower,
+            spend_upper: upper,
+            geos: chosen.groups.concat(),
+            times: chosen.times,
+            kpi: sel.kpi,
         })
     }
 

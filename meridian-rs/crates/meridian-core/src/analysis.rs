@@ -834,6 +834,16 @@ impl<'a> Analysis<'a> {
         })
     }
 
+    /// 発散の数。フルファネルの1段目の分は含まない
+    pub fn divergences(&self) -> usize {
+        self.chains.iter().flat_map(|c| &c.diverging).filter(|&&d| d).count()
+    }
+
+    /// 合成した結果の、指名検索のチャネルの番号と、1段目
+    pub fn funnel_stage(&self) -> Option<(usize, &Analysis<'a>)> {
+        self.funnel.as_ref().map(|f| (f.mediator, f.first))
+    }
+
     /// 収束の確認に使う R-hat。
     pub fn rhat(&self) -> Rhat {
         let width = self.model.n_values();

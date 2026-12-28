@@ -1,0 +1,11 @@
+[package]
+name = "meridian-report"
+version = "0.0.0"
+description = "推定の結果と予算最適化の HTML レポート"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+meridian-core = { path = "../meridian-core" }
+meridian-io = { path = "../meridian-io" }

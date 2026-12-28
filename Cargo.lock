@@ -522,6 +522,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "meridian-report"
+version = "0.0.0"
+dependencies = [
+ "meridian-core",
+ "meridian-io",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
