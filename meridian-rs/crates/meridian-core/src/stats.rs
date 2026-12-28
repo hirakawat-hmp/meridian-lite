@@ -62,6 +62,22 @@ pub struct Rhat {
     pub derived: Posterior,
 }
 
+impl Rhat {
+    /// これ以上なら、収束していないとみなす。本家の判定と同じ値
+    pub const LIMIT: f64 = 1.2;
+
+    /// 最大の R-hat。求められる値がなければ NaN
+    pub fn max(&self) -> f64 {
+        let d = &self.derived;
+        [&self.values, &d.tau_g, &d.mu_t, &d.gamma_gc, &d.gamma_n, &d.gamma_gn]
+            .into_iter()
+            .chain(&d.beta)
+            .chain(&d.beta_g)
+            .flatten()
+            .fold(f64::NAN, |m, &v| m.max(v))
+    }
+}
+
 /// `at(i)` は、チェーン × サンプルの順の i 番目の値。
 pub(crate) fn rhat(n_chains: usize, n_draws: usize, at: impl Fn(usize) -> f64) -> f64 {
     let (m, n) = (n_chains as f64, n_draws as f64);

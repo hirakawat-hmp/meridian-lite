@@ -34,7 +34,7 @@ fn grouped(text: &str) -> String {
 }
 
 /// 表の数。100 以上は整数、1 以上は小数2桁、1 未満は有効数字3桁。
-pub(crate) fn num(v: f64) -> String {
+pub fn num(v: f64) -> String {
     let a = v.abs();
     if !v.is_finite() {
         MISSING.into()
@@ -108,7 +108,7 @@ pub(crate) fn signed(v: f64, text: String) -> String {
 }
 
 /// `v` は百分率の値
-pub(crate) fn pct(v: f64) -> String {
+pub fn pct(v: f64) -> String {
     if !v.is_finite() {
         MISSING.into()
     } else if v.abs() >= 1e6 {

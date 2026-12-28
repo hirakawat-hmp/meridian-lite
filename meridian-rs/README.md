@@ -1,6 +1,6 @@
 # meridian-rs
 
-モデルと NUTS を持つ `meridian-core` と、Python につなぐ `meridian-py` を置く。`meridian-py` は、本家 Meridian 2.3.0 の NUTS 推定だけを Rust に差し替える Python パッケージ `meridian_lite` になる。`meridian-io` は、単体版の CSV の読み込みと、学習したモデルの保存。`meridian-report` は、推定の結果と予算最適化の HTML レポート。[設計](../docs/design.md)と[ロードマップ](../docs/roadmap.md)を見る。
+モデルと NUTS を持つ `meridian-core` と、Python につなぐ `meridian-py` を置く。`meridian-py` は、本家 Meridian 2.3.0 の NUTS 推定だけを Rust に差し替える Python パッケージ `meridian_lite` になる。`meridian-io` は、単体版の CSV の読み込みと、学習したモデルの保存。`meridian-report` は、推定の結果と予算最適化の HTML レポート。`meridian-cli` は、これらをターミナルから使うコマンド `meridian-lite`([使い方](../README.md#rust-だけでcsv-からレポートまで))。[設計](../docs/design.md)と[ロードマップ](../docs/roadmap.md)を見る。
 
 CSV から予算最適化と保存までの例: `cargo run --release -p meridian-io --example optimize`
 

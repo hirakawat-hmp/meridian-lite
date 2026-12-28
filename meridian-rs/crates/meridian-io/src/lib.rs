@@ -8,7 +8,7 @@ mod read;
 
 pub use dataset::{Dataset, Series, funnel_links, per_channel};
 pub use file::FittedModel;
-pub use read::{Columns, OrganicColumns, OrganicRfColumns, PaidColumns, RfColumns};
+pub use read::{Columns, OrganicColumns, OrganicRfColumns, PaidColumns, RfColumns, csv_header};
 
 /// 読めない、使えない理由。
 #[derive(Debug, Clone, PartialEq, Eq)]

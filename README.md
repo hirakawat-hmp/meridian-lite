@@ -81,15 +81,28 @@ cd meridian-lite
 
 ### Rust だけで、CSV からレポートまで
 
-Python も本家も要りません。付属の模擬データで推定し、`target/report/` に2つの HTML を書き出します。
+Python も本家も要りません。まずビルドします。できるファイルは `target/release/meridian-lite` の1つです(Windows では `meridian-lite.exe`)。以下では、これを PATH の通った場所に置いたものとします。
 
 ```sh
-cargo run --release -p meridian-report --example report -- golden/data/geo_media.csv target/report
+cargo build --release -p meridian-cli
 ```
 
-`results.html` が推定の結果、`optimization.html` が予算最適化です。
+使うのは4つのコマンドです。
 
-これは動作を見るための例で、読める列の名前は決まっています。自分の CSV を渡すコマンドは、まだありません。
+```sh
+meridian-lite init data.csv settings.toml               # CSV の列名から、設定ファイルのひな形を作る
+meridian-lite fit settings.toml my.model                # 推定して、モデルを保存する
+meridian-lite report my.model results.html              # 当てはまり、貢献、ROI
+meridian-lite optimize my.model plan.html               # 予算の配分案
+```
+
+- **CSV** は、1行が1つの地域の1つの期間(週など)です。`<広告>_impression` と `<広告>_spend`、`<広告>_reach` と `<広告>_frequency` のような列名は、`init` が役割を推測します。
+- **`init` の後に、必ず設定ファイルを開いて直します。** 列の役割は推測で、統制変数や広告以外の施策は自分で書きます。書き方はファイルの中のコメントにあります。
+- `report` と `optimize` は、結果の表をターミナルにも出します。HTML の名前を省くと、表だけです。
+- 期間は `--from 2024-01-01 --to 2024-12-31`、予算は `--budget 100000000`、目標は `--target-roi 2` のように変えられます。一覧は `meridian-lite help` で見られます。
+- 前からあるファイルは上書きしません。データは外に送りません。
+
+手元に CSV がなければ、付属の模擬データ `golden/data/geo_media.csv` で試せます。
 
 ### Python のコードはそのままで、推定だけを速く
 
@@ -125,10 +138,11 @@ mmm.sample_posterior(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 | 予算最適化 | 本家 | Rust |
 | レポート | 本家 | Rust(日本語の HTML) |
 | 本家のインストール | 要る | 要らない |
-| 入口 | `meridian_lite.install()` | まだない(上の例だけ)。MCP サーバーにする予定 |
+| 入口 | `meridian_lite.install()` | コマンド `meridian-lite`。MCP サーバーも足す予定 |
 
 - **モデル**: 地域別と全国。有料の広告、リーチとフリークエンシー、オーガニック、広告以外の施策、統制変数。
 - **まだ対応していないもの**: ホールドアウト、較正期間、時間で変わる広告効果など。一覧は[設計](docs/design.md#最初に対応する範囲)にあります。
+- **コマンドではまだ指定できないもの**: 事前分布(本家の既定値を使います)、フルファネルの合成、チャネルごとの予算の制約。
 
 ## 本家と合うことの確かめ方
 
