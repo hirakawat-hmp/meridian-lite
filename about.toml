@@ -1,0 +1,6 @@
+# 配布物に同梱する、依存ライブラリのライセンスの一覧を作る設定(cargo-about)。ここにないライセンスの依存が増えると、エラーになる
+accepted = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "Zlib"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+private = { ignore = true }
