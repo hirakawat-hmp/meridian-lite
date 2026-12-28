@@ -94,8 +94,14 @@ fn check_allocation(r: &mut Report, what: &str, z: &mut Case, prefix: &str, got:
     }
 }
 
-/// `golden` の設定を1つずつ最適化して比べる
-fn check_settings(r: &mut Report, case: &str, z: &mut Case, analysis: &Analysis) -> usize {
+/// `golden` の設定を1つずつ最適化して比べる。`hill` は、有料の RF のチャネルが Hill を使うか
+fn check_settings(
+    r: &mut Report,
+    case: &str,
+    z: &mut Case,
+    analysis: &Analysis,
+    hill: &[bool],
+) -> usize {
     let names = z.z.names().iter().filter(|n| n.ends_with("_grid_spend")).count();
     for i in 0..names {
         let p = format!("o{i}");
@@ -151,13 +157,16 @@ fn check_settings(r: &mut Report, case: &str, z: &mut Case, analysis: &Analysis)
             &floats(z, &format!("{p}_grid_incremental")),
         );
         r.check(&format!("{what} 刻み"), &[grid.step], &floats(z, &format!("{p}_grid_step")), 0.0);
-        let frequency = z.floats(&format!("{p}_frequency"));
-        r.check(
-            &format!("{what} フリークエンシー"),
-            got.optimal_frequency.as_deref().unwrap_or_default(),
-            &frequency,
-            0.0,
-        );
+        // 選び方は本家と同じで、ROI の平均が最大の値(同点なら最小)。Hill のないチャネルは ROI が
+        // どの値でも同じなので、本家の選ぶ値は丸め誤差で決まる(golden_analysis.rs と同じ)
+        let mut want = z.floats(&format!("{p}_frequency"));
+        let frequency = got.optimal_frequency.as_deref().unwrap_or_default();
+        for (m, want) in want.iter_mut().enumerate() {
+            if !hill[m] {
+                *want = frequency[m];
+            }
+        }
+        r.check(&format!("{what} フリークエンシー"), frequency, &want, 0.0);
 
         if z.has(&format!("{p}_curve")) {
             let sel = Selection { frequency: got.curve_frequency.as_deref(), ..options.selection };
@@ -188,8 +197,9 @@ fn optimization_matches_meridian() {
         let chains = chains(case);
         let analysis = Analysis::new(&prepared, &chains).unwrap();
         let mut z = Case::open(&format!("optimize/{case}"));
+        let hill = Case::open(case).flags("in_rf_hill");
         let before = r.failed.len();
-        let n = check_settings(&mut r, case, &mut z, &analysis);
+        let n = check_settings(&mut r, case, &mut z, &analysis, &hill);
         println!("{case}: 設定 {n} 個、失敗 {}", r.failed.len() - before);
     }
     println!("指標と格子の最大の相対誤差 {:.1e}", r.worst);
@@ -204,6 +214,7 @@ fn full_funnel_matches_meridian() {
         let (first, second) = (load("first"), load("second"));
         let (data1, data2) = (Case::open(&first).prepare(), Case::open(&second).prepare());
         let (chains1, chains2) = (chains(&first), chains(&second));
+        let hill = Case::open(&second).flags("in_rf_hill");
         let first = Analysis::new(&data1, &chains1).unwrap();
         let mut z = Case::open(&format!("optimize/funnel_{suffix}"));
         let mediator = z.int("mediator").unwrap();
@@ -242,7 +253,7 @@ fn full_funnel_matches_meridian() {
         r.close(&format!("{case} freq_roi"), &four(&freq.roi), &floats(&mut z, "freq_roi"));
         r.check(&format!("{case} 最適値"), &freq.optimal, &floats(&mut z, "freq_optimal"), 0.0);
 
-        let n = check_settings(&mut r, &case, &mut z, &analysis);
+        let n = check_settings(&mut r, &case, &mut z, &analysis, &hill);
         println!("{case}: 設定 {n} 個、間接の割合 {:.3}", floats(&mut z, "indirect_share")[0]);
     }
     println!("指標と格子の最大の相対誤差 {:.1e}", r.worst);
