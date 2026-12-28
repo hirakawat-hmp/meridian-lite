@@ -2,7 +2,9 @@
 
   python benchmark.py run geo stock 1 out.json   1回測る。実装は stock か rust。1回ごとに新しいプロセスで動かす
   python benchmark.py table 結果の場所            集めた JSON を Markdown の表にする
-"""
+
+本家の結果がなければ、表では stock.json(2026-12-28 に GitHub Actions の Linux で測った値)を使う。
+別のマシンの時間なので倍率は出さず、事後平均だけを比べる。"""
 import collections
 import json
 import os
@@ -76,11 +78,18 @@ def table(folder):
         r = json.loads(path.read_text())
         groups[r["model"], r["os"]][r["impl"], r["seed"]] = r
 
+    # 本家を測っていないモデルは、保存した値で補う
+    saved = {key for key, runs in groups.items() if not any(impl == "stock" for impl, _ in runs)}
+    for r in json.loads((pathlib.Path(__file__).parent / "stock.json").read_text()):
+        for key in saved:
+            if key[0] == r["model"]:
+                groups[key]["stock", r["seed"]] = r
+
     def show(values, digits):
         low, mid, high = min(values), statistics.median(values), max(values)
         return f"{mid:,.{digits}f}({low:,.{digits}f}〜{high:,.{digits}f})"
 
-    print("値は中央値(最小〜最大)。時間は `sample_posterior()` の初回で、本家のコンパイルを含む。倍率は同じジョブどうしの比。")
+    print("値は中央値(最小〜最大)。時間は `sample_posterior()` の初回で、本家のコンパイルを含む。倍率は同じジョブどうしの比で、本家が保存した値のときは出さない。")
     print("最大メモリは、どちらも本家の読み込みを含む。収束していない(R-hat が 1.2 以上)回の ESS は当てにならない。\n")
     print("| モデル | マシン | 実装 | 回数 | 時間 秒 | 倍率 | 最小ESS | ESSあたり 秒 | 倍率 | 最大R-hat | 発散 | 最大メモリ MB | 平均のずれ |")
     print("|---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
@@ -91,9 +100,12 @@ def table(folder):
                 continue
             speed = per_ess = shift = ""
             pairs = [(runs["stock", r["seed"]], r) for r in rows if ("stock", r["seed"]) in runs]
-            if impl == "rust" and pairs:
+            if impl == "stock" and (model, machine) in saved:
+                label = "本家(保存した値)"
+            elif impl == "rust" and pairs and (model, machine) not in saved:
                 speed = show([s["seconds"] / r["seconds"] for s, r in pairs], 1)
                 per_ess = show([(s["seconds"] / s["ess"]) / (r["seconds"] / r["ess"]) for s, r in pairs], 1)
+            if impl == "rust" and pairs:
                 shift = show([
                     statistics.pstdev(
                         (a - b) / (p * p + q * q) ** 0.5

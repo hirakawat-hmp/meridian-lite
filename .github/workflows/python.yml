@@ -1,0 +1,46 @@
+# wheel を作って入れ、Python からの差し替えを本家と比べる。関係するファイルが変わったときだけ動く
+name: python
+on:
+  pull_request:
+    paths: &paths
+      - meridian-rs/crates/meridian-core/**
+      - meridian-rs/crates/meridian-py/**
+      - Cargo.toml
+      - Cargo.lock
+      - golden/check_install.py
+      - golden/common.py
+      - golden/uv.lock
+      - .github/workflows/python.yml
+  push:
+    branches: [main]
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [base, geo, nat]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: golden
+    env:
+      PYTHONUTF8: "1"
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: python
+      - run: uv sync --frozen
+      - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
+      - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
+      - run: uv run python check_install.py ${{ matrix.group }}
