@@ -14,6 +14,7 @@ mod optimization;
 mod page;
 mod results;
 
+pub use fmt_value::{num, pct};
 pub use optimization::optimization_report;
 pub use results::results_report;
 

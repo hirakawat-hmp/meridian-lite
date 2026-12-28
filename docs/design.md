@@ -31,7 +31,7 @@ GPU を使わなくても、CPU だけで十分に速く、軽い MMM を作る�
 | | 差し替え(作成済み) | 単体(M7 で作る。これが製品) |
 |---|---|---|
 | 使う人 | Python を書く人 | すべての利用者 |
-| 使い方 | `meridian_lite.install()` | Rust の実行ファイル1つ。入口は MCP |
+| 使い方 | `meridian_lite.install()` | Rust の実行ファイル1つ。入口はコマンドと MCP |
 | Python、本家、JAX、TensorFlow | 要る | **要らない** |
 | 速さ | ○(推定だけ) | ○ |
 | 小ささとメモリ | × | ○ |
@@ -103,6 +103,9 @@ meridian-lite/
 ├── Cargo.toml               ワークスペース
 ├── meridian-rs/crates/
 │   ├── meridian-core/       モデルと NUTS
+│   ├── meridian-io/         CSV の読み込みと、モデルの保存
+│   ├── meridian-report/     HTML レポート
+│   ├── meridian-cli/        コマンド meridian-lite
 │   └── meridian-py/         PyO3 + maturin
 │       └── python/meridian_lite/
 ├── meridian-blood/          速さを比べる実験。配布物には入れない

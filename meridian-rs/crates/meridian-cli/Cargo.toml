@@ -1,0 +1,19 @@
+[package]
+name = "meridian-cli"
+version = "0.0.0"
+description = "CSV から推定、分析、予算最適化、レポートまでを動かすコマンド"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "meridian-lite"
+path = "src/main.rs"
+
+[dependencies]
+meridian-core = { path = "../meridian-core" }
+meridian-io = { path = "../meridian-io" }
+meridian-report = { path = "../meridian-report" }
+serde = { version = "1", features = ["derive"] }
+# 設定ファイル。人が書き、コメントを残せる形式
+toml = "1"
