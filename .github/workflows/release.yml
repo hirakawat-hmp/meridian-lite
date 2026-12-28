@@ -1,0 +1,116 @@
+# 配布物(Rust だけで動くコマンドと、Python 用の wheel)を OS ごとに作り、その OS で動かして確かめる。
+# `v` で始まるタグを push したときは、リリースの下書きも作る。公開は人がする
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [claude/release-build]  # 仮。マージ前に消す
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - about.toml
+      - about.hbs
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: "1"
+      UV_NO_SYNC: "1"
+      # Windows で、Visual C++ の再頒布パッケージがなくても動くようにする
+      RUSTFLAGS: ${{ matrix.name == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.91.11
+        with:
+          tool: cargo-nextest@0.9.154,cargo-about@0.9.3
+      - name: 著作権表示を集める
+        run: |
+          mkdir -p dist licenses
+          cp LICENSE licenses/
+          cargo about generate about.hbs -o licenses/THIRD_PARTY.txt --workspace --fail
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" licenses/RUST_STD.html
+          cp licenses/THIRD_PARTY.txt licenses/RUST_STD.html meridian-rs/crates/meridian-py/python/meridian_lite/
+      - name: 本家の正解データと照合する
+        run: |
+          gh release download "$(golden/tag.sh)" --pattern golden.tar.gz --output - | tar -xz -C golden
+          cargo nextest run --release
+      - name: 作る(Linux は、glibc 2.28 以降の古い環境でも動くようにする)
+        run: |
+          py=meridian-rs/crates/meridian-py/Cargo.toml
+          if [ "$RUNNER_OS" = Linux ]; then
+            rustup target add x86_64-unknown-linux-gnu
+            uvx --with ziglang maturin build --release --zig --compatibility manylinux_2_28 -m $py -i 3.12 -o dist
+            uvx --with ziglang cargo-zigbuild zigbuild --release -p meridian-cli --target x86_64-unknown-linux-gnu.2.28
+            bin=target/x86_64-unknown-linux-gnu/release/meridian-lite
+          else
+            uvx maturin build --release -m $py -i 3.12 -o dist
+            cargo build --release -p meridian-cli
+            bin=target/release/meridian-lite
+          fi
+          dir=meridian-lite-${{ matrix.name }}
+          mkdir "$dir"
+          if [ "$RUNNER_OS" = Windows ]; then bin=$bin.exe; fi
+          cp "$bin" licenses/* "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "dist/$dir.zip" "$dir"; else tar -czf "dist/$dir.tar.gz" "$dir"; fi
+          ls -l "$dir" dist
+      - name: コマンドを、CSV からレポートまで動かす
+        run: |
+          bin=$PWD/meridian-lite-${{ matrix.name }}/meridian-lite
+          mkdir try && cd try
+          cp ../golden/data/geo_media.csv data.csv
+          "$bin" --version
+          "$bin" init data.csv s.toml
+          "$bin" fit s.toml m
+          "$bin" report m r.html
+          "$bin" optimize m o.html
+      - name: wheel を入れて、本家からの差し替えを比べる
+        working-directory: golden
+        run: |
+          uv sync --frozen
+          uv pip install --no-deps ../dist/meridian_lite-*.whl
+          uv run python check_install.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+  draft:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: タグと版が同じか確かめて、下書きを作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in meridian-rs/crates/meridian-{cli,py}/Cargo.toml meridian-rs/crates/meridian-py/pyproject.toml; do
+            grep -qx "version = \"${GITHUB_REF_NAME#v}\"" "$f" || { echo "$f の版が、タグ $GITHUB_REF_NAME と違う"; exit 1; }
+          done
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes
