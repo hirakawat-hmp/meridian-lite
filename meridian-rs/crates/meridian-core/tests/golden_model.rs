@@ -72,3 +72,20 @@ fn gradient_matches_finite_difference() {
         println!("{name}: 中心差分との差 {worst:.1e}");
     }
 }
+
+/// 計算できない点(NaN)の後でも、使い回した作業領域で、新しい作業領域と同じ値になる。
+#[test]
+fn recovers_after_nan() {
+    for name in cases() {
+        let mut z = Golden::open(&name);
+        let model = build_model(&mut z);
+        let x: Array2<f64> = z.get("x");
+        let (x, nan) = (x.row(1).to_vec(), vec![f64::NAN; model.dim()]);
+        let [mut fresh, mut reused] = [vec![0.0; model.dim()], vec![0.0; model.dim()]];
+        let logp = model.logp_and_grad(&mut model.workspace(), &x, &mut fresh);
+        let mut ws = model.workspace();
+        assert!(!model.logp_and_grad(&mut ws, &nan, &mut reused).is_finite());
+        assert_eq!(model.logp_and_grad(&mut ws, &x, &mut reused), logp, "{name}");
+        assert_eq!(reused, fresh, "{name}");
+    }
+}

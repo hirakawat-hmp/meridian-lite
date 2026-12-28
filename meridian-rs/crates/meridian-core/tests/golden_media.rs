@@ -11,8 +11,7 @@ const TOLERANCE: f64 = 1e-10;
 /// 最大の相対誤差。`expected` は [地域][時間][チャネル]。
 fn check(media: &Media, params: &[ChannelParams], expected: &Array3<f64>) -> f64 {
     let (g_len, t_len, m_len) = expected.dim();
-    let mut out = vec![f64::NAN; media.output_len()];
-    media.adstock_hill(params, &mut out, &mut vec![0.0; media.output_len()]);
+    let out = media.respond_all(params);
     let mut worst = 0.0_f64;
     for ((g, t, m), &want) in expected.indexed_iter() {
         let got = out[(m * g_len + g) * t_len + t];
@@ -96,21 +95,21 @@ fn matches_meridian_on_all_types() {
             let [alpha, ec, slope]: [Array2<f64>; 3] =
                 ["alpha", "ec", "slope"].map(|k| z.get(&format!("latent_{k}_{suffix}")));
             let expected: Array<f64, Ix4> = z.get(&format!("{kind}_transformed"));
-            let n = media.output_len();
-            let mut out = [vec![f64::NAN; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
             for (i, want) in expected.outer_iter().enumerate() {
                 let row = |a: &Array2<f64>| a.row(i).to_vec();
                 let params = params(&row(&alpha), &row(&ec), &row(&slope));
-                let [h, dalpha, dec, dslope] = &mut out;
-                if media.is_reach_frequency() {
-                    media.hill_adstock(&params, h, [dalpha, dec, dslope], &mut Vec::new());
-                } else {
-                    media.adstock_hill(&params, h, dalpha);
-                }
+                let h = media.respond_all(&params);
                 let (g_len, t_len, _) = want.dim();
                 for ((g, t, m), &want) in want.indexed_iter() {
-                    let got = h[(m * g_len + g) * t_len + t];
-                    let error = if want == 0.0 { got.abs() } else { ((got - want) / want).abs() };
+                    let h = &h[(m * g_len + g) * t_len..][..t_len];
+                    let got = h[t];
+                    // RF の Adstock は、窓から外れた分を引く漸化式で求める。引き算の丸め誤差は、その地域の
+                    // 一番大きい値に比例するので、その 1e-14 倍までは除く。桁違いに小さい値(1e-80 など)が
+                    // これにあたり、予測値への影響はない
+                    let peak = h.iter().copied().fold(0.0, f64::max);
+                    let slack = if media.is_reach_frequency() { 1e-14 * peak } else { 0.0 };
+                    let error = ((got - want).abs() - slack).max(0.0);
+                    let error = if want == 0.0 { error } else { error / want.abs() };
                     assert!(error <= TOLERANCE, "{name} {kind} 点{i}: {got} != {want}");
                     worst = worst.max(error);
                 }

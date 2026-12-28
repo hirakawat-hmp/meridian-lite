@@ -6,6 +6,7 @@
 mod analysis;
 mod curves;
 mod funnel;
+mod lanes;
 mod media;
 mod model;
 mod optimize;

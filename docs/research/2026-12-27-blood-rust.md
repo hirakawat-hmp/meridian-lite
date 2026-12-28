@@ -19,6 +19,8 @@
 | 数値計算 | f64 の SIMD は4個幅まで。`pow`、`erf`、正規乱数、基本的な BLAS がある |
 | 見当たらないもの | 自動微分、`lgamma`、コレスキー分解 |
 
+2026-12-28 に、0.0.25 で対数密度と勾配を書いた([結果](https://github.com/hirakawat-hmp/meridian-lite/blob/main/meridian-blood/README.md))。Linux のクラウド環境でも動く。既定で AVX2 を使う(x86-64-v3)ので、速さを比べるときは Rust 側もそろえる。
+
 ## Rust から Blood を呼べるか
 
 **呼べる。** Blood 0.0.23 で書いた Adstock + Hill を静的ライブラリにし、Rust 1.101.0 から C ABI で呼んだ。200 点の結果は Rust 版と完全に一致した(Apple M5 Pro)。速度は測っていない。
