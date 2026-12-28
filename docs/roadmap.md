@@ -140,7 +140,7 @@ M6 の結果(2026-12-27、Apple M5 Pro):
 - CSV から推定、分析、予算最適化、保存、読み直しまで Rust だけで動く(`meridian-io`)。CSV から作った前処理の値は本家と相対誤差 2e-14 以下。読み直しても、結果はビット単位で同じ。
 - 付属データ(20地域 × 156週、4チェーン × 1000)で、実行ファイル 1.4 MB、全体で約 4.5 秒、最大メモリ約 65 MB、保存ファイル 10.7 MB(Apple M5 Pro)。
 - CSV の誤りは、行、列、地域、日付を示す。文字コードは UTF-8 と Shift-JIS、日付は `YYYY-MM-DD` と `YYYY/M/D` を読める。桁区切りのカンマなど、あいまいな値はエラーにする。
-- Windows では未確認。
+- Windows でも、照合のテストが全部通った(2026-12-28、GitHub Actions の `windows-latest`)。
 
 7.5 の結果(2026-12-28):
 
@@ -150,7 +150,7 @@ M6 の結果(2026-12-27、Apple M5 Pro):
 - 付属データで、作る時間は推定の結果が約 0.3 秒、予算最適化が約 0.5 秒(最適化の計算を含む)、大きさは 135 KB と 35 KB(Apple M5 Pro)。
 - Chrome だけで確かめた。Safari、Firefox、Windows では未確認。
 
-コマンド `meridian-lite`(2026-12-28): `init`、`fit`、`report`、`optimize` の4つで、利用者の CSV から2つのレポートまで動く([使い方](https://github.com/hirakawat-hmp/meridian-lite#rust-だけでcsv-からレポートまで))。検証用データ `medium.csv` と `national.csv` の全種類入りで動かし、推定はそれぞれ 9.3 秒と 0.8 秒だった(クラウドの Linux、4 CPU、1回だけ)。実行ファイルは 2.4 MB。Windows と Mac では未確認。
+コマンド `meridian-lite`(2026-12-28): `init`、`fit`、`report`、`optimize` の4つで、利用者の CSV から2つのレポートまで動く([使い方](https://github.com/hirakawat-hmp/meridian-lite#rust-だけでcsv-からレポートまで))。検証用データ `medium.csv` と `national.csv` の全種類入りで動かし、推定はそれぞれ 9.3 秒と 0.8 秒だった(クラウドの Linux、4 CPU、1回だけ)。実行ファイルは 2.4 MB。Windows(GitHub Actions の `windows-latest`)でも、付属データで4つとも動いた。Mac では未確認。
 
 大きさと最大メモリの比較(2026-12-28、Linux x86-64、4 CPU・16 GB の同じ仮想マシン):
 
@@ -243,7 +243,9 @@ M8 の結果(2026-12-28、クラウドの仮想マシン、Intel Xeon 2.30GHz、
 - AVX2 と FMA は、実行時に CPU を見て使う。「AVX2 のない CPU」の列は、同じマシンで切り替えを外して測った値で、実際の古い CPU では測っていない。
 - **全国モデルは2割ほど遅くなった。**4地域をまとめて計算する形にしたので、1地域だと枠が余るため。推定は 0.3 秒ほどなので、分けて書くことはしていない。
 - 書いた担当とは別の担当が、乱数で作った 24,000 モデル、288,000 点で前の版と比べた。見つかった違いは2つで、どちらも直した(桁違いに大きい広告量の後に残る丸め誤差と、リーチとフリークエンシーの Hill が 0 に落ちないこと)。残る対数密度の違いは、Hill の値が 1e-308 より小さい所だけで、前の版が早く 0 に落ちるため。
-- 未確認: Arm(Mac)、Windows、GitHub Actions のランナー。
+- GitHub Actions の `ubuntu-latest`(4 CPU、2026-12-28、3回の中央値)で、`sample_posterior()` は地域別 8.7 秒、地域別の全種類入り 18.0 秒、全国の全種類入り 5.1 秒。最大の R-hat は 1.005 以下(中央値)。
+- Windows(`windows-latest`、2026-12-28)でも、照合のテスト 43 本と、wheel を入れて本家と比べる `check_install.py` が全部通った。速さは測っていない。
+- 未確認: Arm(Mac)。
 
 ## GitHub Actions での計測
 
