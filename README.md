@@ -80,13 +80,13 @@ cd meridian-lite
 
 ### Rust だけで、CSV からレポートまで
 
-Python も本家も要りません。付属の模擬データで推定し、`out/` に2つの HTML を書き出します。
+Python も本家も要りません。付属の模擬データで推定し、`target/report/` に2つの HTML を書き出します。
 
 ```sh
-cargo run --release -p meridian-report --example report -- golden/data/geo_media.csv out
+cargo run --release -p meridian-report --example report -- golden/data/geo_media.csv target/report
 ```
 
-`out/results.html` が推定の結果、`out/optimization.html` が予算最適化です。
+`results.html` が推定の結果、`optimization.html` が予算最適化です。
 
 これは動作を見るための例で、読める列の名前は決まっています。自分の CSV を渡すコマンドは、まだありません。
 
