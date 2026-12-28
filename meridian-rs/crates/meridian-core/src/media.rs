@@ -175,6 +175,71 @@ impl Media {
         self.n_channels * self.n_geos * self.n_times
     }
 
+    /// 1地域1チャネル分(`i` はチャネル × 地域の数 + 地域)の変換後の値を、広告量を `scales`
+    /// 倍した分ごとに、`out[倍率][時間]` に書く。分析で使う。微分は求めない。
+    ///
+    /// RF は、`by_reach` ならリーチを、そうでなければフリークエンシーを倍にする。
+    /// Adstock は倍率に対して線形なので、できる限り1回だけかける。`buf` は作業用。
+    pub(crate) fn transform(
+        &self,
+        i: usize,
+        p: &ChannelParams,
+        scales: &[f64],
+        by_reach: bool,
+        buf: &mut Vec<f64>,
+        out: &mut [f64],
+    ) {
+        let (row, n) = (self.row(), self.n_times);
+        let decay = Decay::new(self.window, p.alpha);
+        let x = &self.padded[i * row..][..row];
+        let hill = self.hill[i / self.n_geos];
+        buf.resize(row + n, 0.0);
+        let (q, a) = buf.split_at_mut(row);
+        if !self.is_reach_frequency() {
+            decay.run(x, a, None);
+            let power = hill && p.slope != 1.0;
+            if power {
+                a.iter_mut().for_each(|a| *a = a.powf(p.slope));
+            }
+            let ec = if power { p.ec.powf(p.slope) } else { p.ec };
+            for (&k, out) in scales.iter().zip(out.chunks_exact_mut(n)) {
+                let k = if power { k.powf(p.slope) } else { k };
+                for (out, a) in out.iter_mut().zip(&*a) {
+                    let v = k * a;
+                    *out = if hill { v / (v + ec) } else { v };
+                }
+            }
+            return;
+        }
+        let log = &self.log_frequency[i * row..][..row];
+        // フリークエンシーを `f` 倍したときの、Adstock の値
+        let mut adstock = |f: f64, a: &mut [f64]| {
+            if !hill {
+                return decay.run(x, a, None);
+            }
+            let shift = f.ln() - p.ec.ln();
+            for k in 0..row {
+                q[k] = x[k] / (1.0 + (-p.slope * (log[k] + shift)).exp());
+            }
+            decay.run(q, a, None);
+        };
+        // リーチの倍率と、Hill のないチャネルは、値に掛けるだけ
+        let linear = by_reach || !hill;
+        if linear {
+            adstock(1.0, a);
+        }
+        for (&k, out) in scales.iter().zip(out.chunks_exact_mut(n)) {
+            if linear || k == 1.0 {
+                if !linear {
+                    adstock(1.0, a);
+                }
+                out.iter_mut().zip(&*a).for_each(|(out, a)| *out = k * a);
+            } else {
+                adstock(k, out);
+            }
+        }
+    }
+
     /// Adstock と Hill をかけた値 `h` と、その α での微分 `dh` を、`[チャネル][地域][時間]` の順で書く。
     ///
     /// # Panics

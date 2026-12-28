@@ -436,6 +436,26 @@ impl Model {
         self.centered
     }
 
+    /// 広告の種類ごとの変換前の値。[`Inputs::treatments`] の順
+    pub(crate) fn media(&self) -> &[Media] {
+        &self.media
+    }
+
+    /// 全種類を通したチャネルごとの、変換のパラメータ。`values` は [`Self::constrain`] の出力の並び。
+    pub(crate) fn channel_params(&self, values: &[f64]) -> Vec<ChannelParams> {
+        let params = |c: &Channel| ChannelParams {
+            alpha: values[c.alpha],
+            ec: values[c.ec],
+            slope: values[c.slope],
+        };
+        self.channels.iter().map(params).collect()
+    }
+
+    /// [`Self::constrain`] の出力のうち、Hill を使わないチャネルの ec と傾きの位置
+    pub(crate) fn unused_hill(&self) -> impl Iterator<Item = usize> {
+        self.channels.iter().filter(|c| !c.hill).flat_map(|c| [c.ec, c.slope])
+    }
+
     /// 推定するパラメータの数
     pub fn dim(&self) -> usize {
         self.dim

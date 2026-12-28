@@ -10,6 +10,7 @@ import pathlib
 import subprocess
 import sys
 
+import export_analysis
 import jax
 import numpy as np
 from common import ALL_TYPES, TYPE_CASES, build_model
@@ -371,6 +372,17 @@ def main(case):
     np.savez(path, **out)
     print(f"{case}: dim={dim} points={len(x)} finite={np.isfinite(value).all() and np.isfinite(grad).all()} "
           f"fd_error={fd_error.max():.1e} logp0={float(value[0]):.6f} size={path.stat().st_size / 1e6:.1f}MB")
+
+    # 分析の照合。裾の点は係数があふれるので、中心に近い別の固定点を使う
+    if case != "large":
+        x = np.random.default_rng(2).normal(0, 0.5, (export_analysis.CHAINS * export_analysis.DRAWS, dim))
+        latents = setup.bijector.forward(x)._asdict()
+        derived = [reconstruct({k: v[i] for k, v in latents.items()}) for i in range(len(x))]
+        everything = {k: np.stack([d[k] for d in derived]) for k in derived[0]}
+        everything |= {k: np.asarray(v) for k, v in latents.items()}
+        values = np.concatenate(
+            [np.asarray(v).reshape(len(x), -1) for v in latents.values()], axis=1)
+        export_analysis.write(case, mmm, everything, values, list(latents))
 
 
 def all_cases():

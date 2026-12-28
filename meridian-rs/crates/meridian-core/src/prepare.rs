@@ -141,7 +141,7 @@ pub enum Baseline {
 
 /// 前処理できない理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataError(String);
+pub struct DataError(pub(crate) String);
 
 impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,6 +160,8 @@ pub struct Prepared {
     pub max_lag: usize,
     /// `[地域][時間]` 人口で割ってから標準化した KPI
     pub kpi_scaled: Vec<f64>,
+    /// `[地域][時間]` 元の KPI
+    pub kpi: Vec<f64>,
     /// 人口で割った KPI の平均と標準偏差
     pub kpi_mean: f64,
     pub kpi_stdev: f64,
@@ -192,6 +194,8 @@ pub struct PreparedChannels {
     pub median: Vec<f64>,
     /// `[チャネル]` 有料の広告の、費用の合計。オーガニックは空
     pub spend: Vec<f64>,
+    /// `[地域][時間][チャネル]` 有料の広告の費用。オーガニックは空
+    pub spend_by_cell: Vec<f64>,
     /// `[チャネル]` ROI か貢献度に置くとき、掛けると増分の合計になる量
     pub total: Option<Vec<f64>>,
     pub hill: Vec<bool>,
@@ -214,6 +218,8 @@ pub struct Standardized {
 #[derive(Debug, Clone)]
 pub struct PreparedNonMedia {
     pub scaled: Standardized,
+    /// `[地域][時間][施策]` 元の値
+    pub values: Vec<f64>,
     /// `[施策]` 標準化した基準の値
     pub baseline: Vec<f64>,
     /// 事前分布を係数に置くか
@@ -501,6 +507,30 @@ fn channels(
         ensure(raw.spend.is_empty(), || format!("{name} に費用は使えません"))?;
         Vec::new()
     };
+    let spend_by_cell = if kind.paid && raw.spend.len() == n {
+        // チャネルごとの費用は、KPI の期間の広告量(RF はインプレッション)に比例して配る。本家と同じ
+        let lead = (n_media_times - n_times) * n;
+        let mut units = Vec::with_capacity(n_geos * n_times * n);
+        for g in 0..n_geos {
+            let row = g * n_media_times * n + lead..(g + 1) * n_media_times * n;
+            if kind.rf {
+                let pairs = raw.values[row.clone()].iter().zip(&raw.frequency[row]);
+                units.extend(pairs.map(|(v, f)| v * f));
+            } else {
+                units.extend_from_slice(&raw.values[row]);
+            }
+        }
+        let mut sums = vec![0.0; n];
+        for row in units.chunks_exact(n) {
+            sums.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+        }
+        for row in units.chunks_exact_mut(n) {
+            row.iter_mut().enumerate().for_each(|(m, v)| *v *= spend[m] / sums[m]);
+        }
+        units
+    } else {
+        raw.spend.to_vec()
+    };
 
     let hill = expand(&spec.hill, true, n, name)?;
     Ok(PreparedChannels {
@@ -508,6 +538,7 @@ fn channels(
         frequency: raw.frequency.to_vec(),
         median,
         spend,
+        spend_by_cell,
         total: None,
         hill,
         alpha: Vec::new(),
@@ -731,7 +762,8 @@ impl Prepared {
             let effect = priors_in(effect, default, n, name, ANY)?;
             let xi = priors_in(&s.xi, half_normal(5.0), n, "xi_n", POSITIVE)?;
             let xi = if national { vec![Prior::Fixed(0.0); n] } else { xi };
-            Some(PreparedNonMedia { scaled, baseline, coefficient: s.coefficient, effect, xi })
+            let (values, coefficient) = (data.non_media.to_vec(), s.coefficient);
+            Some(PreparedNonMedia { scaled, values, baseline, coefficient, effect, xi })
         };
 
         ensure(!by_total || mean_and_stdev(kpi_scaled.iter().copied()).1 >= 1e-4, || {
@@ -763,6 +795,7 @@ impl Prepared {
             n_times,
             n_media_times,
             max_lag: spec.max_lag,
+            kpi: data.kpi.to_vec(),
             kpi_scaled,
             kpi_mean,
             kpi_stdev,

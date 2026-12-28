@@ -2,7 +2,8 @@
 
 use std::fs::File;
 
-use ndarray::{Array, Dimension, OwnedRepr};
+use meridian_core::{Baseline, ChannelSpec, Channels, Data, Knots, Prepared, Prior, Spec};
+use ndarray::{Array, Array0, Array2, Dimension, IxDyn, OwnedRepr};
 use ndarray_npy::{NpzReader, ReadableElement};
 
 pub struct Golden(NpzReader<File>);
@@ -67,7 +68,7 @@ pub const KINDS: [(&str, &str); 4] = [("media", "m"), ("rf", "rf"), ("om", "om")
 #[allow(dead_code)]
 pub fn media(z: &mut Golden, kind: &str) -> Option<meridian_core::Media> {
     use meridian_core::Media;
-    use ndarray::{Array0, Array1, Array2, Array3};
+    use ndarray::{Array1, Array3};
 
     if !z.names().iter().any(|n| *n == format!("in_{kind}_scaled")) {
         return None;
@@ -97,7 +98,7 @@ pub fn media(z: &mut Golden, kind: &str) -> Option<meridian_core::Media> {
 #[allow(dead_code)]
 pub fn build_model(z: &mut Golden) -> meridian_core::Model {
     use meridian_core::{Inputs, Model, NonMedia, Prior, Priors, Treatment};
-    use ndarray::{Array0, Array1, Array2, Array3};
+    use ndarray::{Array1, Array3};
 
     let names: Vec<String> = z.names();
     let has = |name: &str| names.iter().any(|n| n == name);
@@ -217,4 +218,187 @@ pub fn build_model(z: &mut Golden) -> meridian_core::Model {
         },
     })
     .unwrap()
+}
+
+/// 前処理の端の条件。`golden/export.py` の `prep_` で始まるケース
+#[allow(dead_code)]
+pub const PREP: [&str; 11] = [
+    "skew",
+    "knot1",
+    "knot_list",
+    "knot_count",
+    "total",
+    "total_nat",
+    "revenue",
+    "by_channel",
+    "same_control",
+    "custom",
+    "custom_kpi",
+];
+
+/// 正解データの1ケース
+#[allow(dead_code)]
+pub struct Case {
+    pub z: Golden,
+    pub keys: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl Case {
+    pub fn open(name: &str) -> Self {
+        let mut z = Golden::open(name);
+        let keys = z.names();
+        Self { z, keys }
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.keys.iter().any(|k| k == key)
+    }
+
+    /// 平らな列。なければ空
+    pub fn floats(&mut self, key: &str) -> Vec<f64> {
+        if !self.has(key) {
+            return Vec::new();
+        }
+        self.z.get::<f64, IxDyn>(key).iter().copied().collect()
+    }
+
+    pub fn int(&mut self, key: &str) -> Option<usize> {
+        self.has(key).then(|| self.z.get::<i64, ndarray::Ix0>(key).into_scalar() as usize)
+    }
+
+    pub fn ints(&mut self, key: &str) -> Vec<usize> {
+        self.z.get::<i64, ndarray::Ix1>(key).iter().map(|&v| v as usize).collect()
+    }
+
+    pub fn flag(&mut self, key: &str) -> bool {
+        let value: Array0<bool> = self.z.get(key);
+        value.into_scalar()
+    }
+
+    pub fn flags(&mut self, key: &str) -> Vec<bool> {
+        if !self.has(key) {
+            return Vec::new();
+        }
+        self.z.get::<bool, ndarray::Ix1>(key).to_vec()
+    }
+
+    /// `{prefix}_prior_{name}` の事前分布。なければ空
+    pub fn priors(&mut self, prefix: &str, name: &str) -> Vec<Prior> {
+        let kind = format!("{prefix}_prior_{name}_kind");
+        if !self.has(&kind) {
+            return Vec::new();
+        }
+        let kinds = self.ints(&kind);
+        let params: Array2<f64> = self.z.get(&format!("{prefix}_prior_{name}_params"));
+        kinds
+            .iter()
+            .zip(params.rows())
+            .map(|(&kind, p)| {
+                let [a, b, c, d] = [p[0], p[1], p[2], p[3]];
+                // 並びは golden/export.py の PRIOR_KINDS
+                match kind {
+                    0 => Prior::Normal { loc: a, scale: b },
+                    1 => Prior::HalfNormal { scale: a },
+                    2 => Prior::LogNormal { loc: a, scale: b },
+                    3 => Prior::ShiftedLogNormal { loc: a, scale: b, shift: c },
+                    4 => Prior::Uniform { low: a, high: b },
+                    5 => Prior::Beta { a, b },
+                    6 => Prior::TruncatedNormal { loc: a, scale: b, low: c, high: d },
+                    7 => Prior::Fixed(a),
+                    _ => panic!("{kind}"),
+                }
+            })
+            .collect()
+    }
+
+    /// 生の入力と設定から前処理をする
+    pub fn prepare(&mut self) -> Prepared {
+        let population = self.floats("raw_population");
+        let n_geos = population.len();
+        let kpi = self.floats("raw_kpi");
+        let n_times = kpi.len() / n_geos;
+        let shape = |case: &mut Self, key: &str| {
+            case.has(key).then(|| case.z.get::<f64, IxDyn>(key).shape()[1])
+        };
+        let n_media_times = shape(self, "raw_media").or_else(|| shape(self, "raw_rf")).unwrap();
+        let raw: Vec<[Vec<f64>; 3]> = KINDS
+            .iter()
+            .map(|(kind, _)| {
+                ["", "_frequency", "_spend"].map(|p| self.floats(&format!("raw_{kind}{p}")))
+            })
+            .collect();
+        let channels: Vec<Option<Channels>> = raw
+            .iter()
+            .map(|[values, frequency, spend]| {
+                (!values.is_empty()).then_some(Channels { values, frequency, spend })
+            })
+            .collect();
+        let revenue = self.floats("raw_revenue_per_kpi");
+        let non_media = self.floats("raw_non_media_treatments");
+        let controls = self.floats("raw_controls");
+        let data = Data {
+            n_times,
+            n_media_times,
+            kpi: &kpi,
+            kpi_is_revenue: self.flag("set_kpi_is_revenue"),
+            revenue_per_kpi: self.has("raw_revenue_per_kpi").then_some(&revenue[..]),
+            population: &population,
+            media: channels[0],
+            rf: channels[1],
+            organic_media: channels[2],
+            organic_rf: channels[3],
+            non_media: &non_media,
+            controls: &controls,
+        };
+
+        let mut spec = Spec {
+            max_lag: self.int("in_max_lag").unwrap(),
+            baseline_geo: self.int("set_baseline_geo"),
+            population_scaled_controls: self.flags("set_scaled_control"),
+            knot_values: self.priors("raw", "knot_values"),
+            sigma: self.priors("raw", "sigma").first().copied(),
+            tau: self.priors("raw", "tau_g_excl_baseline"),
+            gamma_c: self.priors("raw", "gamma_c"),
+            xi_c: self.priors("raw", "xi_c"),
+            ..Spec::default()
+        };
+        if let Some(n) = self.int("set_knot_count") {
+            spec.knots = Knots::Count(n);
+        }
+        if self.has("set_knot_at") {
+            spec.knots = Knots::At(self.ints("set_knot_at"));
+        }
+        let channel = |case: &mut Self, kind: &str, s: &str| {
+            let total = if kind == "media" || kind == "rf" { "roi" } else { "contribution" };
+            ChannelSpec {
+                coefficient: case.flag(&format!("set_coefficient_{kind}")),
+                hill: case.flags(&format!("in_{kind}_hill")),
+                alpha: case.priors("raw", &format!("alpha_{s}")),
+                ec: case.priors("raw", &format!("ec_{s}")),
+                eta: case.priors("raw", &format!("eta_{s}")),
+                slope: case.priors("raw", &format!("slope_{s}")),
+                effect: case.priors("raw", &format!("{total}_{s}")),
+                beta: case.priors("raw", &format!("beta_{s}")),
+            }
+        };
+        let [media, rf, om, orf] = KINDS.map(|(kind, s)| channel(self, kind, s));
+        (spec.media, spec.rf, spec.organic_media, spec.organic_rf) = (media, rf, om, orf);
+        let n = &mut spec.non_media;
+        n.coefficient = self.flag("set_coefficient_n");
+        n.population_scaled = self.flags("set_scaled_non_media");
+        n.contribution = self.priors("raw", "contribution_n");
+        n.gamma = self.priors("raw", "gamma_n");
+        n.xi = self.priors("raw", "xi_n");
+        n.baseline = self
+            .floats("set_baseline")
+            .chunks(2)
+            .map(|b| match b[0] as usize {
+                0 => Baseline::Min,
+                1 => Baseline::Max,
+                _ => Baseline::Value(b[1]),
+            })
+            .collect();
+        Prepared::new(&data, &spec).unwrap()
+    }
 }
