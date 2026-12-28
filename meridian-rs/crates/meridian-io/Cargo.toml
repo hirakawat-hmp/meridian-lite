@@ -1,0 +1,20 @@
+[package]
+name = "meridian-io"
+version = "0.0.0"
+description = "CSV の読み込みと、学習したモデルの保存"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+csv = "1"
+# 日本語版 Excel が保存する Shift-JIS の CSV を読むため
+encoding_rs = "0.8"
+meridian-core = { path = "../meridian-core", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip がないと、読み戻した小数が最後の桁でずれることがある
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+ndarray = "0.17"
+ndarray-npy = "0.11"

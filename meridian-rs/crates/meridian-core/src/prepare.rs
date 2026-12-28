@@ -45,6 +45,7 @@ pub struct Channels<'a> {
 
 /// 設定。本家の `ModelSpec` のうち、対応する分。
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Spec {
     pub max_lag: usize,
     pub knots: Knots,
@@ -88,6 +89,7 @@ impl Default for Spec {
 
 /// ノットの指定。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Knots {
     /// 全国モデルは 1、地域別は期間の数
     #[default]
@@ -102,6 +104,7 @@ pub enum Knots {
 
 /// 広告の種類1つ分の設定。列は、空なら既定値、長さ 1 なら全チャネルに同じもの。
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChannelSpec {
     /// 事前分布を係数に置くか。`false` なら、有料の広告は ROI、オーガニックは貢献度に置く
     pub coefficient: bool,
@@ -119,6 +122,7 @@ pub struct ChannelSpec {
 
 /// 広告以外の施策の設定。列の扱いは [`ChannelSpec`] と同じ。
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NonMediaSpec {
     /// 事前分布を係数に置くか。`false` なら、貢献度に置く
     pub coefficient: bool,
@@ -132,6 +136,7 @@ pub struct NonMediaSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Baseline {
     Min,
     Max,

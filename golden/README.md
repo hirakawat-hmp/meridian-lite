@@ -8,6 +8,7 @@ uv sync
 uv run python export.py            # 全部のケースを out/*.npz に。4つずつ並列で約3分
 uv run python export.py all_geo    # 1つだけ。roi、coef、*_small、large と、common.py の TYPE_CASES の _geo、_nat、前処理の端の条件の prep_*
 uv run python export_media.py      # out/media.npz。Adstock と Hill の端の条件
+uv run python export_csv.py        # out/all_geo.csv と all_nat.csv。CSV の読み込みの照合に使う
 uv run python check_golden.py      # 正解データを NumPy だけで検算(全部の書き出し後)
 uv run python truth.py             # 勾配が桁落ちする成分を、60桁の十進数で計算し直す
 uv run python profile_stock.py     # 本家の勾配の時間と回数。large を付けると、大きいモデルの時間

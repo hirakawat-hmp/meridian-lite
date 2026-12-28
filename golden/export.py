@@ -449,7 +449,9 @@ def all_cases():
     sys.exit(f"失敗: {failed}" if failed else 0)
 
 
-if len(sys.argv) > 1:
-    main(sys.argv[1])
-else:
-    all_cases()
+# export_csv.py が CASES を読み込むので、直接実行したときだけ書き出す
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        main(sys.argv[1])
+    else:
+        all_cases()

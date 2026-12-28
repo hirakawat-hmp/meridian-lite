@@ -3,6 +3,7 @@
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Prior {
     Normal {
         loc: f64,
