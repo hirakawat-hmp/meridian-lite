@@ -14,6 +14,10 @@ pub struct Stats {
 impl Stats {
     pub(crate) const NAN: Self =
         Self { mean: f64::NAN, median: f64::NAN, low: f64::NAN, high: f64::NAN };
+
+    pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        Self { mean: f(self.mean), median: f(self.median), low: f(self.low), high: f(self.high) }
+    }
 }
 
 /// サンプルを要約する。`level` は信用区間の幅(0.9 なら 5% と 95%)。分位の求め方は本家
@@ -24,18 +28,25 @@ pub fn summarize(samples: &mut [f64], level: f64) -> Stats {
     if n == 0 || samples.iter().any(|v| v.is_nan()) {
         return Stats::NAN;
     }
-    samples.sort_unstable_by(f64::total_cmp);
-    let quantile = |q: f64| {
+    // 要る順位だけを決める。全部を並べ替えるより速い
+    let quantile = |samples: &mut [f64], q: f64| {
         let at = (n - 1) as f64 * q;
-        let i = at.floor() as usize;
-        let (a, b, t) = (samples[i], samples[(i + 1).min(n - 1)], at - at.floor());
+        let (_, a, above) = samples.select_nth_unstable_by(at.floor() as usize, f64::total_cmp);
+        let b = above.iter().copied().min_by(f64::total_cmp).unwrap_or(*a);
+        let (a, t) = (*a, at - at.floor());
         if t >= 0.5 { b - (b - a) * (1.0 - t) } else { a + (b - a) * t }
+    };
+    let (below, &mut upper, _) = samples.select_nth_unstable_by(n / 2, f64::total_cmp);
+    let lower = if n % 2 == 1 {
+        upper
+    } else {
+        below.iter().copied().max_by(f64::total_cmp).unwrap_or(upper)
     };
     Stats {
         mean,
-        median: (samples[(n - 1) / 2] + samples[n / 2]) / 2.0,
-        low: quantile((1.0 - level) / 2.0),
-        high: quantile((1.0 + level) / 2.0),
+        median: (lower + upper) / 2.0,
+        low: quantile(samples, (1.0 - level) / 2.0),
+        high: quantile(samples, (1.0 + level) / 2.0),
     }
 }
 

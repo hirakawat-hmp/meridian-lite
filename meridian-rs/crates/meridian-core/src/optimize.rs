@@ -4,9 +4,11 @@
 //! 最大の一手を選び続ける。配列は `[行][チャネル]` で、チャネルは有料の広告、RF の順。
 //! 合成した [`Analysis`](フルファネル)にも、そのまま使う。
 
-use std::thread;
+use std::{f64::consts::PI, thread};
 
-use crate::{Analysis, DataError, Selection, Stats, analysis::Job, analysis::threads, summarize};
+use crate::{
+    Analysis, DataError, Selection, Stats, analysis::Job, analysis::threads, lanes::fma, summarize,
+};
 
 /// 本家が限界 ROI で費用を増やす割合
 const INCREASE: f64 = 0.01;
@@ -218,7 +220,25 @@ impl Analysis<'_> {
         let n_media = self.n_media();
         let multipliers: Vec<Vec<f64>> =
             (0..n_media).map(|j| columns[j].iter().map(|&s| ratio(s, j)).collect()).collect();
-        let mut incremental = self.media_grid(&sel, &chosen.groups[0], &chosen.times, &multipliers);
+        // 傾き 1 の Hill は倍率の滑らかな関数なので、少しの点で求めて補間する。
+        // 平均してから補間しても、全部の点で求めて平均しても同じ
+        let smooth = |a: &Analysis| {
+            a.samples.iter().all(|s| s.params[..a.n_media()].iter().all(|p| p.slope == 1.0))
+        };
+        let smooth = smooth(self) && self.funnel.as_ref().is_none_or(|f| smooth(f.first));
+        let nodes: Vec<Option<Vec<f64>>> =
+            multipliers.iter().map(|m| smooth.then(|| nodes(m)).flatten()).collect();
+        let points: Vec<Vec<f64>> = nodes
+            .iter()
+            .zip(&multipliers)
+            .map(|(nodes, all)| nodes.as_ref().unwrap_or(all).clone())
+            .collect();
+        let mut incremental = self.media_grid(&sel, &chosen.groups[0], &chosen.times, &points);
+        for ((values, nodes), all) in incremental.iter_mut().zip(&nodes).zip(&multipliers) {
+            if let Some(nodes) = nodes {
+                *values = interpolate(nodes, values, all);
+            }
+        }
         if n > n_media {
             // RF の増分は費用に比例する。上限の1点から求めて、丸めの違いで順が変わらないようにする
             let mut scales = vec![1.0; self.n_ad_channels()];
@@ -372,6 +392,46 @@ impl Analysis<'_> {
     }
 }
 
+/// 小さい順の倍率 `all` の代わりに計算する、チェビシェフ点。減らせないときは `None`。
+///
+/// `Σ w k a / (k a + ec)` の極は、どれも `k <= 0` にある。範囲 `[下限, 上限]` を `[-1, 1]` に写すと
+/// 極は `-x` かそれより先なので、n 点の補間の相対誤差は `2 (x + √(x² - 1))^-n` 以下になる。
+fn nodes(all: &[f64]) -> Option<Vec<f64>> {
+    let (&low, &high) = (all.first()?, all.last()?);
+    if !(low > 0.0 && high > low) {
+        return None;
+    }
+    let x = (high + low) / (high - low);
+    let n = (1e-16f64.ln() / -(x + (x * x - 1.0).sqrt()).ln()).ceil() as usize;
+    // `hill_sums` は8点ずつ計算する
+    let n = n.next_multiple_of(8);
+    let at = |i| (low + high) / 2.0 + (high - low) / 2.0 * angle(i, n).cos();
+    (n < all.len()).then(|| (0..n).map(at).collect())
+}
+
+fn angle(i: usize, n: usize) -> f64 {
+    (i as f64 + 0.5) / n as f64 * PI
+}
+
+/// [`nodes`] の点での値から、`all` での値を求める(重心形式の補間)。
+fn interpolate(nodes: &[f64], values: &[f64], all: &[f64]) -> Vec<f64> {
+    let n = nodes.len();
+    let at = |k: f64| {
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for (i, (node, value)) in nodes.iter().zip(values).enumerate() {
+            if k == *node {
+                return *value;
+            }
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let w = sign * angle(i, n).sin() / (k - node);
+            sum += w * value;
+            weights += w;
+        }
+        sum / weights
+    };
+    all.iter().map(|&k| at(k)).collect()
+}
+
 /// [`Work::add`] の作業用
 #[derive(Default)]
 struct Work {
@@ -411,28 +471,57 @@ impl Work {
     }
 }
 
-/// 倍率を8個ずつまとめて、SIMD にする
+/// `out[k] += Σ_t w[t] v / (v + ec)`、`v = 倍率[k] × a[t]`
 fn hill_sums(a: &[f64], w: &[f64], ec: f64, scales: &[f64], out: &mut [f64]) {
-    fn block<const N: usize>(a: &[f64], w: &[f64], ec: f64, k: &[f64; N], out: &mut [f64; N]) {
+    /// 倍率 N 個ずつまとめる。割り算は遅いので、`paired` の時点までは2時点で1回にする
+    #[inline(always)]
+    fn block<const N: usize>(
+        a: &[f64],
+        w: &[f64],
+        ec: f64,
+        paired: usize,
+        k: &[f64; N],
+        out: &mut [f64; N],
+    ) {
         let mut sum = [0.0; N];
-        for (&a, &w) in a.iter().zip(w) {
+        let ((a, a1), (w, w1)) = (a.split_at(paired), w.split_at(paired));
+        for (a, w) in a.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
+            let c = [w[0] * a[0], w[1] * a[1]];
             for i in 0..N {
-                let v = k[i] * a;
-                sum[i] += w * (v / (v + ec));
+                let (p, q) = (fma(k[i], a[0], ec), fma(k[i], a[1], ec));
+                sum[i] += fma(c[0], q, c[1] * p) / (p * q);
+            }
+        }
+        for (a, w) in a1.iter().zip(w1) {
+            for i in 0..N {
+                sum[i] += w * a / fma(k[i], *a, ec);
             }
         }
         for i in 0..N {
-            out[i] += sum[i];
+            out[i] += k[i] * sum[i];
         }
     }
-    let (blocks, rest) = scales.as_chunks::<8>();
-    let (out_blocks, out_rest) = out.as_chunks_mut::<8>();
-    for (k, out) in blocks.iter().zip(out_blocks) {
-        block(a, w, ec, k, out);
+    struct Sums<'a>(&'a [f64], &'a [f64], f64, &'a [f64], &'a mut [f64]);
+    impl pulp::WithSimd for Sums<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: pulp::Simd>(self, _: S) {
+            let Self(a, w, ec, scales, out) = self;
+            // 傾きが大きいと値も極端になり、分母どうしの積があふれるか 0 になる
+            let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+            let fits = ec > 1e-150 && max(scales) * max(a) + ec < 1e150;
+            let paired = if fits { a.len() / 2 * 2 } else { 0 };
+            let (blocks, rest) = scales.as_chunks::<8>();
+            let (out_blocks, out_rest) = out.as_chunks_mut::<8>();
+            for (k, out) in blocks.iter().zip(out_blocks) {
+                block(a, w, ec, paired, k, out);
+            }
+            for (k, out) in rest.iter().zip(out_rest) {
+                block(a, w, ec, paired, &[*k], std::array::from_mut(out));
+            }
+        }
     }
-    for (k, out) in rest.iter().zip(out_rest) {
-        block(a, w, ec, &[*k], std::array::from_mut(out));
-    }
+    pulp::Arch::new().dispatch(Sums(a, w, ec, scales, out));
 }
 
 /// `limit` は固定の予算。チャネルごとの列は、費用の小さい順
@@ -557,5 +646,43 @@ fn allocate(spend: &[f64], impressions: &[f64], folded: &[f64], level: f64) -> A
         total_roi: total_incremental / budget,
         total_cpik: sum / f64::from(count),
         profit: total_incremental - budget,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 桁があふれそうな値でも、元の式と合う。
+    #[test]
+    fn hill_sums_match_definition() {
+        let (w, scales) = ([1.0, 2.0, 0.5], [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]);
+        for (unit, ec) in [(1.0, 0.7), (1e200, 1.0), (1e200, 1e200), (1e-200, 1e-200)] {
+            let a = [0.0, unit, 3.0 * unit];
+            let mut out = [0.0; 9];
+            hill_sums(&a, &w, ec, &scales, &mut out);
+            for (got, k) in out.iter().zip(&scales) {
+                let want: f64 = a.iter().zip(&w).map(|(a, w)| w * (k * a / (k * a + ec))).sum();
+                assert!((got - want).abs() <= 1e-14 * want, "{unit} {ec} {k}: {got} != {want}");
+            }
+        }
+    }
+
+    /// 極が範囲にいちばん近い(飽和しきった)ときも、直接計算した値と合う。
+    #[test]
+    fn interpolation_matches_direct_values() {
+        for (low, high) in [(0.7, 1.3), (0.5, 1.5), (0.05, 1.0)] {
+            let all: Vec<f64> = (0..=400).map(|i| low + (high - low) * i as f64 / 400.0).collect();
+            let nodes = nodes(&all).unwrap();
+            for ec in [1e-9, 1e-3, 1.0, 1e3, 1e9] {
+                let f = |k: &f64| k / (k + ec);
+                let values: Vec<f64> = nodes.iter().map(f).collect();
+                for (got, want) in interpolate(&nodes, &values, &all).iter().zip(all.iter().map(f))
+                {
+                    assert!((got / want - 1.0).abs() < 1e-14, "{low} {ec}: {got} != {want}");
+                }
+            }
+        }
+        assert!(nodes(&[0.0, 1.0]).is_none() && nodes(&[1.0]).is_none());
     }
 }

@@ -5,7 +5,10 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Case, PREP, cases};
-use meridian_core::{Analysis, ChainDraws, Selection, Stats, Summary, SummaryOptions};
+use meridian_core::{
+    Analysis, BaselineSummary, ChainDraws, ExpectedVsActual, Selection, Stats, Summary,
+    SummaryOptions,
+};
 use ndarray::{Array0, IxDyn};
 
 const TOLERANCE: f64 = 1e-9;
@@ -203,6 +206,21 @@ fn check_case(name: &str, r: &mut Report) {
         let key = format!("{p}_accuracy");
         // R² は 1 から引いて作るので、0 の近くは 1 に対する誤差で見る
         r.close(name, &key, &got, &floats(&mut z, &key), 1.0);
+
+        // まとめて求めても、1つずつ求めた値と同じ
+        let got = a.overview(&sel, level).unwrap();
+        let whole = Selection { by_geo: false, by_time: false, ..sel };
+        let base = a.baseline_summary(&whole, level).unwrap();
+        let series = a.expected_vs_actual(&Selection { by_time: true, ..whole }, level).unwrap();
+        let parts = |series: &ExpectedVsActual, base: &BaselineSummary| {
+            let stats = [&series.expected, &series.baseline, &base.outcome];
+            let stats = stats.into_iter().chain([&base.pct_of_contribution]);
+            [stats.flat_map(|s| four(s)).collect(), series.actual.clone()].concat()
+        };
+        let want = parts(&series, &base);
+        r.close(name, "overview", &parts(&got.series, &got.baseline), &want, 0.0);
+        assert_eq!(got.accuracy.national, accuracy.national, "{name} {p}");
+        assert_eq!(got.accuracy.geo, accuracy.geo, "{name} {p}");
 
         let multipliers = floats(&mut z, &format!("{p}_multipliers"));
         let curves = a.response_curves(&sel, &multipliers, by_reach, level).unwrap();

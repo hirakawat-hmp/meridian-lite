@@ -199,8 +199,16 @@ impl Media {
 
     /// Adstock だけをかけた、1地域1チャネル分の `out[時間]`。RF では使わない。
     pub(crate) fn adstock(&self, i: usize, alpha: f64, out: &mut [f64]) {
+        struct Adstock<'a>(Decay, &'a [f64], &'a mut [f64]);
+        impl pulp::WithSimd for Adstock<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn with_simd<S: pulp::Simd>(self, _: S) {
+                self.0.run(self.1, self.2, None);
+            }
+        }
         let x = &self.padded[i * self.row()..][..self.row()];
-        Decay::new(self.window, alpha).run(x, out, None);
+        pulp::Arch::new().dispatch(Adstock(Decay::new(self.window, alpha), x, out));
     }
 
     /// 地域、KPI の期間、チャネルの数。
@@ -219,6 +227,37 @@ impl Media {
     /// RF は、`by_reach` ならリーチを、そうでなければフリークエンシーを倍にする。
     /// Adstock は倍率に対して線形なので、できる限り1回だけかける。`buf` は作業用。
     pub(crate) fn transform(
+        &self,
+        i: usize,
+        p: &ChannelParams,
+        scales: &[f64],
+        by_reach: bool,
+        buf: &mut Vec<f64>,
+        out: &mut [f64],
+    ) {
+        // クロージャで渡すと、AVX2 用に作られない
+        struct Transform<'a>(
+            &'a Media,
+            usize,
+            &'a ChannelParams,
+            &'a [f64],
+            bool,
+            &'a mut Vec<f64>,
+            &'a mut [f64],
+        );
+        impl pulp::WithSimd for Transform<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn with_simd<S: pulp::Simd>(self, _: S) {
+                let Self(media, i, p, scales, by_reach, buf, out) = self;
+                media.transform_inline(i, p, scales, by_reach, buf, out);
+            }
+        }
+        pulp::Arch::new().dispatch(Transform(self, i, p, scales, by_reach, buf, out));
+    }
+
+    #[inline(always)]
+    fn transform_inline(
         &self,
         i: usize,
         p: &ChannelParams,
@@ -250,30 +289,17 @@ impl Media {
             return;
         }
         let log = &self.log_frequency[i * row..][..row];
-        // フリークエンシーを `f` 倍したときの、Adstock の値
-        let mut adstock = |f: f64, a: &mut [f64]| {
-            if !hill {
-                return decay.run(x, a, None);
-            }
-            let shift = f.ln() - p.ec.ln();
-            for k in 0..row {
-                q[k] = x[k] / (1.0 + (-p.slope * (log[k] + shift)).exp());
-            }
-            decay.run(q, a, None);
-        };
         // リーチの倍率と、Hill のないチャネルは、値に掛けるだけ
         let linear = by_reach || !hill;
+        let curve = |f: f64| hill.then(|| (p.slope, p.ec.ln() - f.ln()));
         if linear {
-            adstock(1.0, a);
+            decay.reach(x, log, curve(1.0), q, a);
         }
         for (&k, out) in scales.iter().zip(out.chunks_exact_mut(n)) {
-            if linear || k == 1.0 {
-                if !linear {
-                    adstock(1.0, a);
-                }
+            if linear {
                 out.iter_mut().zip(&*a).for_each(|(out, a)| *out = k * a);
             } else {
-                adstock(k, out);
+                decay.reach(x, log, curve(k), q, out);
             }
         }
     }
@@ -420,9 +446,9 @@ impl Decay {
         for x in x[..self.window + N - 1].windows(N) {
             for k in 0..N {
                 if D {
-                    da[k] = da[k] * self.alpha + a[k];
+                    da[k] = lanes::fma(da[k], self.alpha, a[k]);
                 }
-                a[k] = a[k] * self.alpha + x[k];
+                a[k] = lanes::fma(a[k], self.alpha, x[k]);
             }
         }
         for k in 0..N {
@@ -432,7 +458,25 @@ impl Decay {
         (a, da)
     }
 
+    /// リーチ `x` に、Hill の (傾き, ln ec) があればかけてから、Adstock をかける。`q` は作業用。
+    #[inline(always)]
+    fn reach(
+        &self,
+        x: &[f64],
+        log: &[f64],
+        hill: Option<(f64, f64)>,
+        q: &mut [f64],
+        out: &mut [f64],
+    ) {
+        let Some((slope, log_ec)) = hill else { return self.run(x, out, None) };
+        for ((q, x), log) in q.iter_mut().zip(x).zip(log) {
+            *q = x * lanes::sigmoid(slope * (log - log_ec));
+        }
+        self.run(q, out, None);
+    }
+
     /// Adstock だけをかける。`da` は、α での微分が要るときだけ渡す。
+    #[inline(always)]
     fn run(&self, x: &[f64], a: &mut [f64], da: Option<&mut [f64]>) {
         match da {
             Some(da) => self.run_into::<true>(x, a, da),

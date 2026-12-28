@@ -1,6 +1,8 @@
 //! ターミナルなどに出す、文字だけの表。
 
-use meridian_core::{Analysis, Fit, Optimization, Rhat, Selection, Stats, SummaryOptions};
+use meridian_core::{
+    Analysis, Fit, Optimization, Overview, Rhat, Selection, Stats, SummaryOptions,
+};
 use meridian_io::Dataset;
 
 use crate::{Error, Settings, num, pct};
@@ -89,8 +91,8 @@ pub fn results_text(
         analysis.summary(&selection, &SummaryOptions { non_paid, ..SummaryOptions::default() })
     };
     let (all, paid) = (summary(true)?, summary(false)?);
-    let baseline = analysis.baseline_summary(&selection, 0.9)?.pct_of_contribution[0];
-    let accuracy = analysis.accuracy(&selection)?;
+    let Overview { baseline, accuracy, .. } = analysis.overview(&selection, 0.9)?;
+    let baseline = baseline.pct_of_contribution[0];
 
     let mut out = heading(data, analysis, settings);
     let mut fit = |name: &str, f: &Fit| {
