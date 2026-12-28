@@ -1,9 +1,13 @@
-# 本家と Rust 版の推定を比べる。時間がかかるので、手動か、下のファイルを変えたときだけ動く
+# Rust 版の推定を測る。手動でだけ動く。本家は、事後平均だけを保存した値(golden/stock.json)と比べる。
+# 倍率を出したいときだけ、stock を選んで本家も同じマシンで測る(1時間ほどかかる)
 name: benchmark
 on:
   workflow_dispatch:
-  push:
-    paths: [.github/workflows/benchmark.yml, golden/benchmark.py]
+    inputs:
+      stock:
+        description: 本家も同じマシンで測り、倍率を出す
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -33,14 +37,15 @@ jobs:
       - run: uv sync --frozen
       - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
       - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
+      - run: uv run python benchmark.py run ${{ matrix.model }} rust ${{ matrix.seed }} result-rust.json
       # 同じマシンで続けて測る
-      - run: uv run python benchmark.py run ${{ matrix.model }} rust ${{ matrix.seed }} rust.json
-      - run: uv run python benchmark.py run ${{ matrix.model }} stock ${{ matrix.seed }} stock.json
+      - run: uv run python benchmark.py run ${{ matrix.model }} stock ${{ matrix.seed }} result-stock.json
+        if: inputs.stock
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ${{ matrix.model }}-${{ matrix.seed }}
-          path: golden/*.json
+          path: golden/result-*.json
   table:
     needs: sample
     if: always()
