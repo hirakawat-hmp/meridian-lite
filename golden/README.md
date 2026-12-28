@@ -28,6 +28,13 @@ uv run --no-sync python check_install.py base     # 組ごと(base、geo、nat)�
 uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_types、fallback、all_geo、rf_nat など)
 ```
 
+本家なしの入口(`fit()` など)は、wheel だけを入れた別の環境で、コマンドと同じ結果になることを確かめる。約 10 秒。
+
+```sh
+cargo build --release -p meridian-cli
+uv run --no-project --with ../target/wheels/meridian_lite-*.whl --with pandas python check_standalone.py ../target/release/meridian-lite
+```
+
 各ケースには生の入力、設定、本家の前処理の値も入る。Rust の前処理と後処理は `tests/golden_prepare.rs` が照合する。
 
 `export.py` は、固定のサンプル(2チェーン × 5)から本家の `Analyzer` で求めた値も `out/analysis/*.npz` に書き出す(`export_analysis.py`。`large` を除く)。Rust の分析は `tests/golden_analysis.rs` が照合する。

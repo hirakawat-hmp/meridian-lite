@@ -1,4 +1,4 @@
-//! 推定の結果と予算最適化の HTML レポート。値の計算は `meridian-core` がする。
+//! 推定の結果と予算最適化の、HTML レポートと、文字だけの表。値の計算は `meridian-core` がする。
 //!
 //! どちらも1つのファイルで完結し、外部の読み込みはない。図は SVG で、文字は HTML に置く
 //! (幅が変わっても、文字の大きさが変わらないように)。
@@ -13,10 +13,12 @@ mod fmt_value;
 mod optimization;
 mod page;
 mod results;
+mod text;
 
 pub use fmt_value::{num, pct};
 pub use optimization::optimization_report;
 pub use results::results_report;
+pub use text::{convergence, optimization_text, results_text};
 
 /// 表示の設定。
 #[derive(Debug, Clone, Copy)]

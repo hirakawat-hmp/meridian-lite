@@ -1,21 +1,17 @@
-//! 推定の設定ファイル(TOML)と、そのひな形。
+//! 推定の設定(TOML のファイルか、同じ形の JSON)と、設定ファイルのひな形。
 
-use std::{
-    fmt::Write,
-    path::{Path, PathBuf, absolute},
-};
+use std::path::{Path, PathBuf, absolute};
 
 use meridian_core::{Knots, Spec};
-use meridian_io::{Columns, Dataset, per_channel};
 use serde::Deserialize;
 
-use crate::Result;
+use crate::{Columns, Dataset, Error, Result, csv_header, ensure, per_channel};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// 相対パスは、設定ファイルのある場所から見る
-    pub csv: PathBuf,
+    /// 相対パスは、設定ファイルのある場所から見る。データを別に渡すときは使わない
+    pub csv: Option<PathBuf>,
     pub columns: Columns,
     #[serde(default)]
     pub model: ModelSettings,
@@ -53,19 +49,35 @@ impl Default for Sampling {
 impl Settings {
     pub fn read(path: &Path) -> Result<Self> {
         let place = path.display();
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("{place} を読めません: {e}"))?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error(format!("{place} を読めません: {e}")))?;
         let mut out: Self =
-            toml::from_str(&text).map_err(|e| format!("{place} の書き方が違います\n{e}"))?;
-        if out.columns.kpi.is_empty() || out.columns.time.is_empty() {
-            return Err(
-                format!("{place} の [columns] の kpi と time に、列名を書いてください").into()
-            );
-        }
-        if let Some(folder) = path.parent() {
-            out.csv = folder.join(&out.csv);
+            toml::from_str(&text).map_err(|e| Error(format!("{place} の書き方が違います\n{e}")))?;
+        out.check(&place.to_string())?;
+        if let (Some(folder), Some(csv)) = (path.parent(), &mut out.csv) {
+            *csv = folder.join(&csv);
         }
         Ok(out)
+    }
+
+    /// 設定ファイルと同じ形の JSON から読む。相対パスは、今のフォルダーから見る
+    pub fn from_json(text: &str) -> Result<Self> {
+        let out: Self = serde_json::from_str(text)
+            .map_err(|e| Error(format!("設定の書き方が違います: {e}")))?;
+        out.check("設定")?;
+        Ok(out)
+    }
+
+    fn check(&self, place: &str) -> Result<()> {
+        ensure(!self.columns.kpi.is_empty() && !self.columns.time.is_empty(), || {
+            format!("{place} の [columns] の kpi と time に、列名を書いてください")
+        })
+    }
+
+    /// 設定に書いた CSV を読む
+    pub fn read_csv(&self) -> Result<Dataset> {
+        let path = self.csv.as_ref().ok_or_else(|| Error("設定に csv がありません".into()))?;
+        Dataset::read_csv(path, &self.columns)
     }
 }
 
@@ -81,16 +93,16 @@ impl ModelSettings {
         let scaled: Vec<_> =
             self.population_scaled_controls.iter().map(|n| (n.as_str(), true)).collect();
         spec.population_scaled_controls = per_channel(&data.controls.names, false, &scaled)
-            .map_err(|e| format!("population_scaled_controls: {e}"))?;
+            .map_err(|e| Error(format!("population_scaled_controls: {e}")))?;
         Ok(spec)
     }
 }
 
 impl Sampling {
     pub fn settings(&self) -> Result<meridian_core::Settings> {
-        if self.chains == 0 || self.adapt == 0 || self.keep == 0 {
-            return Err("[sampling] の chains、adapt、keep は 1 以上にしてください".into());
-        }
+        ensure(self.chains > 0 && self.adapt > 0 && self.keep > 0, || {
+            "[sampling] の chains、adapt、keep は 1 以上にしてください".into()
+        })?;
         Ok(meridian_core::Settings {
             n_chains: self.chains,
             n_adapt: self.adapt,
@@ -108,12 +120,16 @@ fn quote(text: &str) -> String {
 }
 
 /// 列名の終わり方から、役割を推測したひな形。推測できない列は、コメントに並べる
-pub fn template(csv: &Path, out: &Path, header: &[String]) -> Result<String> {
-    let (csv, out) = (absolute(csv)?, absolute(out)?);
+pub fn template(csv: &Path, out: &Path) -> Result<String> {
+    let header = &csv_header(csv)?;
+    let full = |path: &Path| {
+        absolute(path).map_err(|e| Error(format!("{} の場所が分かりません: {e}", path.display())))
+    };
+    let (csv, out) = (full(csv)?, full(out)?);
     // 同じフォルダーなら、まとめて動かせるように名前だけにする
     let csv = if csv.parent() == out.parent() { csv.file_name().map(Path::new) } else { None }
         .unwrap_or(&csv);
-    let csv = csv.to_str().ok_or("CSV の場所を UTF-8 で書けません")?;
+    let csv = csv.to_str().ok_or_else(|| Error("CSV の場所を UTF-8 で書けません".into()))?;
 
     let mut rest: Vec<&str> = header.iter().map(String::as_str).filter(|h| !h.is_empty()).collect();
     let mut take = |candidates: &[String]| -> Option<&str> {
@@ -151,10 +167,10 @@ pub fn template(csv: &Path, out: &Path, header: &[String]) -> Result<String> {
             }
             _ => continue,
         };
-        write!(list, "  {{ name = {}", quote(name))?;
+        *list += &format!("  {{ name = {}", quote(name));
         for (field, column) in fields {
             let Some(column) = column else { continue };
-            write!(list, ", {field} = {}", quote(column))?;
+            *list += &format!(", {field} = {}", quote(column));
             rest.retain(|h| h != column);
         }
         list.push_str(" },\n");

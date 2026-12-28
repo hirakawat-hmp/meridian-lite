@@ -5,11 +5,11 @@ build-backend = "maturin"
 [project]
 name = "meridian-lite"
 version = "0.0.0"
-description = "Meridian の NUTS 推定を Rust に差し替える"
+description = "GPU なしで速く動く MMM。CSV から推定、予算最適化、レポートまで"
 license = "PolyForm-Noncommercial-1.0.0"
 requires-python = ">=3.10"
-# 本家 google-meridian は install() を呼ぶ環境に入っている前提
-dependencies = ["numpy"]
+# 本家 google-meridian と numpy が要るのは、本家の推定を差し替える install() だけ
+dependencies = []
 
 [tool.maturin]
 python-source = "python"

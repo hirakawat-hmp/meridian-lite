@@ -1,4 +1,5 @@
-//! `meridian-core` と Python の境目。NumPy 配列と Rust の変換、エラーの変換だけをする。
+//! Rust の crate と Python の境目。型とエラーの変換だけをする。ここには本家の推定を差し替える口、
+//! [`standalone`] には本家なしで動かす口を置く。
 
 use std::{collections::HashMap, sync::atomic::Ordering::Relaxed};
 
@@ -13,6 +14,8 @@ use pyo3::{
     exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError},
     prelude::*,
 };
+
+mod standalone;
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -280,5 +283,8 @@ impl Model {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Model>()?;
-    m.add_class::<Monitor>()
+    m.add_class::<Monitor>()?;
+    m.add_class::<standalone::Fitted>()?;
+    m.add_function(wrap_pyfunction!(standalone::settings_template, m)?)?;
+    m.add_function(wrap_pyfunction!(standalone::fit, m)?)
 }

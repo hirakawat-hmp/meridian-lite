@@ -1,12 +1,9 @@
-//! ターミナルに出す表。
+//! ターミナルなどに出す、文字だけの表。
 
-use std::fmt::Write;
-
-use meridian_core::{Analysis, Fit, Optimization, Selection, Stats, SummaryOptions};
+use meridian_core::{Analysis, Fit, Optimization, Rhat, Selection, Stats, SummaryOptions};
 use meridian_io::Dataset;
-use meridian_report::{Settings, num, pct};
 
-use crate::Result;
+use crate::{Error, Settings, num, pct};
 
 /// 全角を2文字分と数えた幅
 fn width(text: &str) -> usize {
@@ -49,7 +46,43 @@ fn has_revenue(data: &Dataset) -> bool {
     data.kpi_is_revenue || data.revenue_per_kpi.is_some()
 }
 
-pub fn results(data: &Dataset, analysis: &Analysis, settings: &Settings) -> Result<String> {
+/// 収束の確認。結果の前に、必ず出す
+pub fn convergence(analysis: &Analysis) -> String {
+    let rhat = analysis.rhat().max();
+    let verdict = if rhat < Rhat::LIMIT {
+        ""
+    } else if rhat >= Rhat::LIMIT {
+        "⚠ 収束していません。この結果は使わず、設定の adapt と keep を増やすか、データを見直してください。\n"
+    } else {
+        "⚠ 収束を確認できません。チェーンを2本以上にして、推定し直してください。\n"
+    };
+    format!(
+        "{verdict}収束の目安: 最大の R-hat {rhat:.3}({} 未満が必要)、発散 {} 回\n",
+        Rhat::LIMIT,
+        analysis.divergences()
+    )
+}
+
+/// 見た期間と、収束の確認
+fn heading(data: &Dataset, analysis: &Analysis, settings: &Settings) -> String {
+    let times: Vec<&String> = match settings.times {
+        Some(times) => times.iter().map(|&t| &data.times()[t]).collect(),
+        None => data.times().iter().collect(),
+    };
+    let period = match times.as_slice() {
+        [first, .., last] => format!("{first} 〜 {last}"),
+        [only] => format!("{only} 〜 {only}"),
+        [] => String::new(),
+    };
+    format!("期間: {period}({} 期間)\n{}\n", times.len(), convergence(analysis))
+}
+
+/// 当てはまりと、チャネルごとの貢献と ROI
+pub fn results_text(
+    data: &Dataset,
+    analysis: &Analysis,
+    settings: &Settings,
+) -> Result<String, Error> {
     let revenue = has_revenue(data);
     let selection = Selection { times: settings.times, ..Selection::default() };
     let summary = |non_paid| {
@@ -59,26 +92,24 @@ pub fn results(data: &Dataset, analysis: &Analysis, settings: &Settings) -> Resu
     let baseline = analysis.baseline_summary(&selection, 0.9)?.pct_of_contribution[0];
     let accuracy = analysis.accuracy(&selection)?;
 
-    let mut out = String::new();
+    let mut out = heading(data, analysis, settings);
     let mut fit = |name: &str, f: &Fit| {
-        writeln!(
-            out,
-            "当てはまり({name}): R² {:.3}、MAPE {}、wMAPE {}",
+        out += &format!(
+            "当てはまり({name}): R² {:.3}、MAPE {}、wMAPE {}\n",
             f.r_squared,
             pct(f.mape * 100.0),
             pct(f.wmape * 100.0)
-        )
+        );
     };
-    fit("全体", &accuracy.national)?;
+    fit("全体", &accuracy.national);
     if let Some(geo) = &accuracy.geo {
-        fit("地域ごと", geo)?;
+        fit("地域ごと", geo);
     }
-    writeln!(
-        out,
-        "ベースライン: {}の {}\n",
+    out += &format!(
+        "ベースライン: {}の {}\n\n",
         if revenue { "売上" } else { settings.kpi_name },
         pct(baseline.mean)
-    )?;
+    );
 
     let mut rows = vec![cells(&["チャネル", "費用", "増分", "貢献度"])];
     rows[0].extend(if revenue {
@@ -108,7 +139,13 @@ pub fn results(data: &Dataset, analysis: &Analysis, settings: &Settings) -> Resu
     Ok(out)
 }
 
-pub fn optimization(data: &Dataset, best: &Optimization, settings: &Settings) -> String {
+/// 予算の配分案
+pub fn optimization_text(
+    data: &Dataset,
+    analysis: &Analysis,
+    best: &Optimization,
+    settings: &Settings,
+) -> String {
     let revenue = has_revenue(data);
     let (before, after) = (&best.nonoptimized, &best.optimized);
     let change = |from: f64, to: f64| format!("{:+.1}%", (to / from - 1.0) * 100.0);
@@ -135,7 +172,7 @@ pub fn optimization(data: &Dataset, best: &Optimization, settings: &Settings) ->
         num(after.total_incremental),
         num(if revenue { after.total_roi } else { after.total_cpik }),
     ]);
-    let mut out = table(&rows);
+    let mut out = heading(data, analysis, settings) + &table(&rows);
     if let Some(frequency) = &best.optimal_frequency {
         let each = data.rf.names.iter().zip(frequency).map(|(n, f)| format!("{n} {}", num(*f)));
         out += &format!(

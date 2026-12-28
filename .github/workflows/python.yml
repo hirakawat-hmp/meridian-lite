@@ -1,13 +1,12 @@
-# wheel を作って入れ、Python からの差し替えを本家と比べる。関係するファイルが変わったときだけ動く
+# wheel を作って入れ、Python からの差し替えを本家と、本家なしの入口をコマンドと比べる。関係するファイルが変わったときだけ動く
 name: python
 on:
   pull_request:
     paths: &paths
-      - meridian-rs/crates/meridian-core/**
-      - meridian-rs/crates/meridian-py/**
+      - meridian-rs/crates/**
       - Cargo.toml
       - Cargo.lock
-      - golden/check_install.py
+      - golden/check_*.py
       - golden/common.py
       - golden/uv.lock
       - .github/workflows/python.yml
@@ -44,3 +43,19 @@ jobs:
       - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
       - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
       - run: uv run python check_install.py ${{ matrix.group }}
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # ビルドの速さを優先する。本家との比較は上の check がする
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: uvx maturin build --release -m meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o dist
+      - run: cargo build --release -p meridian-cli
+      # wheel が対応する、いちばん古い Python で動かす
+      - run: uv run --no-project --python 3.10 --with dist/meridian_lite-*.whl --with pandas --with tomli python golden/check_standalone.py target/release/meridian-lite

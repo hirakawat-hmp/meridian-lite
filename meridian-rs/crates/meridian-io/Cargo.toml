@@ -1,7 +1,7 @@
 [package]
 name = "meridian-io"
 version = "0.0.0"
-description = "CSV の読み込みと、学習したモデルの保存"
+description = "CSV と設定の読み込みと、学習したモデルの保存"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,6 +15,8 @@ meridian-core = { path = "../meridian-core", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip がないと、読み戻した小数が最後の桁でずれることがある
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# 設定ファイル。人が書き、コメントを残せる形式
+toml = "1"
 
 [dev-dependencies]
 ndarray = "0.17"
