@@ -3,8 +3,6 @@
 name: golden
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/python-check-ci]
 permissions:
   contents: write
 concurrency:
