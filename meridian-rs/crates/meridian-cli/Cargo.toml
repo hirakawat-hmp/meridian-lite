@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "CSV から推定、分析、予算最適化、レポートまでを動かすコマンド"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [[bin]]

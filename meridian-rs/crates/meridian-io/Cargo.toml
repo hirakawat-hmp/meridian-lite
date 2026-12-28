@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "CSV の読み込みと、学習したモデルの保存"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
