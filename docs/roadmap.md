@@ -150,6 +150,8 @@ M6 の結果(2026-12-27、Apple M5 Pro):
 - 付属データで、作る時間は推定の結果が約 0.3 秒、予算最適化が約 0.5 秒(最適化の計算を含む)、大きさは 135 KB と 35 KB(Apple M5 Pro)。
 - Chrome だけで確かめた。Safari、Firefox、Windows では未確認。
 
+コマンド `meridian-lite`(2026-12-28): `init`、`fit`、`report`、`optimize` の4つで、利用者の CSV から2つのレポートまで動く([使い方](https://github.com/hirakawat-hmp/meridian-lite#rust-だけでcsv-からレポートまで))。検証用データ `medium.csv` と `national.csv` の全種類入りで動かし、推定はそれぞれ 9.3 秒と 0.8 秒だった(クラウドの Linux、4 CPU、1回だけ)。実行ファイルは 2.4 MB。Windows と Mac では未確認。
+
 大きさと最大メモリの比較(2026-12-28、Linux x86-64、4 CPU・16 GB の同じ仮想マシン):
 
 | | 本家 | Rust | 比 |
