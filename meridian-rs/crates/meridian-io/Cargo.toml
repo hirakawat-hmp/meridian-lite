@@ -1,6 +1,6 @@
 [package]
 name = "meridian-io"
-version = "0.0.0"
+version = "0.1.0"
 description = "CSV と設定の読み込みと、学習したモデルの保存"
 edition.workspace = true
 rust-version.workspace = true

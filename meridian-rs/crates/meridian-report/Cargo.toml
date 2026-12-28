@@ -1,6 +1,6 @@
 [package]
 name = "meridian-report"
-version = "0.0.0"
+version = "0.1.0"
 description = "推定の結果と予算最適化の HTML レポート"
 edition.workspace = true
 rust-version.workspace = true
