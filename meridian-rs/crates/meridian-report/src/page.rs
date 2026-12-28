@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use meridian_core::{Analysis, Stats};
+use meridian_core::{Analysis, Rhat, Stats};
 use meridian_io::Dataset;
 
 use crate::{
@@ -192,11 +192,7 @@ pub(crate) fn convergence(analysis: &Analysis) -> (String, String) {
     let mut worst = f64::NAN;
     let mut divergences = 0;
     for stage in stages.into_iter().flatten() {
-        let r = stage.rhat();
-        let d = &r.derived;
-        let lists = [&r.values, &d.tau_g, &d.mu_t, &d.gamma_gc, &d.gamma_n, &d.gamma_gn];
-        let all = lists.into_iter().chain(&d.beta).chain(&d.beta_g).flatten();
-        worst = all.fold(worst, |m, &v| m.max(v));
+        worst = worst.max(stage.rhat().max());
         divergences += stage.divergences();
     }
     let rhat = match worst {
@@ -204,7 +200,7 @@ pub(crate) fn convergence(analysis: &Analysis) -> (String, String) {
         v if v > 0.0 => "非常に大きい値".into(),
         _ => MISSING.into(),
     };
-    let warning = if worst >= 1.2 {
+    let warning = if worst >= Rhat::LIMIT {
         format!(
             "<div class=\"warning\" role=\"alert\"><strong>⚠ この結果は信用しないでください。</strong>推定が収束していません(最大の R-hat が {rhat}。1.2 以上)。回数を増やすか、データと設定を見直して推定し直してください。</div>"
         )

@@ -34,7 +34,7 @@ uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_ty
 
 代表的なモデルとフルファネルの2本(`funnel_*`)では、本家の予算最適化の結果を `out/optimize/*.npz` にも書き出し(`export_optimize.py`)、`tests/golden_optimize.rs` が照合する。
 
-`data/geo_media.csv` は Meridian に付属する模擬データ(Apache-2.0、https://github.com/google/meridian)。リーチとフリークエンシー、オーガニック、広告以外の施策は付属しないので、`common.py` の `synthesize` が、乱数の種を固定してこのデータから作る。`out/` は git に入れず、上のコマンドで作り直す。
+`data/geo_media.csv` は Meridian に付属する模擬データ([Apache-2.0](LICENSE-geo_media.txt)、https://github.com/google/meridian)。リーチとフリークエンシー、オーガニック、広告以外の施策は付属しないので、`common.py` の `synthesize` が、乱数の種を固定してこのデータから作る。`out/` は git に入れず、上のコマンドで作り直す。
 
 ## 正解データの使い回し
 
