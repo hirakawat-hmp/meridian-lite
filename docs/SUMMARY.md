@@ -15,6 +15,7 @@
 
 - [設計](design.md)
 - [ロードマップ](roadmap.md)
+- [互換版](compat.md)
 
 # 調査メモ
 
