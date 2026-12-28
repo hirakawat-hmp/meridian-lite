@@ -161,4 +161,4 @@ mmm.sample_posterior(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 
 ソースコードを公開していますが、**商用利用はできません**。[PolyForm Noncommercial License 1.0.0](LICENSE) のもとで、個人の研究、実験、学習や、教育機関、公的な研究機関などでの非商用の利用ができます。正確な条件は、ライセンスの本文が優先します。
 
-[`golden/data/geo_media.csv`](golden/data/geo_media.csv) は Google の Meridian に付属する模擬データをそのまま置いたもので、このファイルには [Apache License 2.0](golden/data/LICENSE) が適用されます。
+[`golden/data/geo_media.csv`](golden/data/geo_media.csv) は Google の Meridian に付属する模擬データをそのまま置いたもので、このファイルには [Apache License 2.0](golden/LICENSE-geo_media.txt) が適用されます。
