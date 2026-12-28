@@ -1,0 +1,39 @@
+# 検証用の CSV(小・中・大・全国)を作り、リリースに置く。リリースのファイルに保持期限はない。手動でだけ動く
+name: datasets
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: データの版(v1、v2 など)。中身を変えたら上げる。同じ版があれば失敗する
+        required: true
+        default: v1
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: 版の書き方を確かめる
+        run: '[[ "$VERSION" =~ ^v[0-9]+$ ]] || { echo "::error::版は v1 のように書く"; exit 1; }'
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+        working-directory: golden
+      - run: uv run --no-sync python export_datasets.py
+        working-directory: golden
+      # 製品のリリース(v0.1.0 など)と混ざらないよう、タグに dataset- を付け、Latest にしない
+      - name: リリースに置く
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/golden"
+          cat > notes.md <<EOF
+          検証とベンチマーク用の CSV。製品のリリースではない。大きさ、列、使い方は [golden/README.md]($url/README.md#検証用データ)。
+
+          [Meridian](https://github.com/google/meridian) 付属の模擬データ([Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0))を [export_datasets.py]($url/export_datasets.py) で変更し、合成した列と地域を足したもの。実データは含まない。
+          EOF
+          gh release create "dataset-$VERSION" golden/out/datasets/*.csv \
+            --target "$GITHUB_SHA" --latest=false --title "検証用データ $VERSION" --notes-file notes.md
