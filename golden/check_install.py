@@ -316,6 +316,13 @@ def check_fallback():
     print("ホールドアウトあり: sample_posterior() が本家で最後まで動く")
 
 
+def send_sigint():
+    if os.name == "nt":  # Windows の os.kill は、Python を通さずにプロセスを終わらせる
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 def check_interrupt():
     """Ctrl-C(SIGINT)で、推定の途中で止まる。"""
     meridian_lite.install(fallback="error")
@@ -325,7 +332,7 @@ def check_interrupt():
     def interrupt(progress):
         if progress.draw >= 50 and not sent:
             sent.append(time.time())
-            os.kill(os.getpid(), signal.SIGINT)
+            send_sigint()
 
     try:
         mmm.sample_posterior(
@@ -337,7 +344,7 @@ def check_interrupt():
     assert waited < 5 and not any(t.name == "meridian_lite-nuts" for t in threading.enumerate())
     # 通知を使わない場合も同じ
     mmm = build_model(**SMALL)
-    threading.Timer(2.0, os.kill, (os.getpid(), signal.SIGINT)).start()
+    threading.Timer(2.0, send_sigint).start()
     start = time.time()
     try:
         mmm.sample_posterior(n_chains=4, n_adapt=2_000_000, n_burnin=0, n_keep=10)
@@ -364,7 +371,7 @@ CHECKS |= {
 for suffix in ("geo", "nat"):  # ほかの種類を足したモデル。地域別と全国
     GROUPS[suffix] = [f"{name}_{suffix}" for name in TYPE_CASES]
 # 同時に動かす数。1つで 1GB ほど使う
-PARALLEL = 10
+PARALLEL = min(10, os.cpu_count())
 
 
 def main():

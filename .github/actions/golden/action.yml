@@ -1,0 +1,21 @@
+name: 正解データ
+description: golden/out を用意する。作るのに20分ほどかかるので、作り方が変わったときだけ作り直す
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v6
+      id: golden
+      with:
+        path: golden/out
+        # 正解データを作るファイルだけを並べる。ベンチマークや確認用のファイルを変えても作り直さない
+        key: golden-${{ hashFiles('golden/export.py', 'golden/export_analysis.py', 'golden/export_optimize.py', 'golden/export_media.py', 'golden/export_csv.py', 'golden/common.py', 'golden/uv.lock', 'golden/data/**') }}
+    - uses: astral-sh/setup-uv@v10.4.2
+      if: steps.golden.outputs.cache-hit != 'true'
+    - if: steps.golden.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: golden
+      run: |
+        uv sync --frozen
+        uv run --no-sync python export.py
+        uv run --no-sync python export_media.py
+        uv run --no-sync python export_csv.py
