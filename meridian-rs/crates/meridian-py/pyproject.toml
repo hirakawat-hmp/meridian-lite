@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "meridian-lite"
+version = "0.0.0"
+description = "Meridian の NUTS 推定を Rust に差し替える"
+requires-python = ">=3.10"
+# 本家 google-meridian は install() を呼ぶ環境に入っている前提
+dependencies = ["numpy"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "meridian_lite._native"

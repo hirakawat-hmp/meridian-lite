@@ -1,0 +1,20 @@
+[package]
+name = "meridian-core"
+version = "0.0.0"
+description = "Meridian のモデルの計算。Python のことは知らない"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# 設定(Spec)を保存するためのもの。既定では使わない
+serde = ["dep:serde"]
+
+[dependencies]
+libm = "0.2"
+nuts-rs = { version = "0.19.1", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+ndarray = "0.17"
+ndarray-npy = "0.11"

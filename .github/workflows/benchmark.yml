@@ -1,0 +1,53 @@
+# 本家と Rust 版の推定を比べる。時間がかかるので、手動か、下のファイルを変えたときだけ動く
+name: benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/benchmark.yml, golden/benchmark.py]
+permissions:
+  contents: read
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  sample:
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [geo, geo_all, national_all]
+        seed: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+        working-directory: golden
+    env:
+      BENCH_OS: ubuntu-latest
+      UV_NO_SYNC: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
+      - run: uv sync --frozen
+      - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
+      - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
+      # 同じマシンで続けて測る
+      - run: uv run python benchmark.py run ${{ matrix.model }} rust ${{ matrix.seed }} rust.json
+      - run: uv run python benchmark.py run ${{ matrix.model }} stock ${{ matrix.seed }} stock.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.model }}-${{ matrix.seed }}
+          path: golden/*.json
+  table:
+    needs: sample
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: results
+      - run: python3 golden/benchmark.py table results | tee -a "$GITHUB_STEP_SUMMARY"

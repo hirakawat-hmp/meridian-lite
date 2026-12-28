@@ -1,0 +1,5 @@
+# meridian-py を cargo だけで検査・ビルドできるようにする。Python の版は abi3-py310 で固定しているので、
+# 手元の Python は調べない(古い python3 が先に見つかると失敗するため)。maturin のビルドには影響しない。
+[env]
+PYO3_NO_PYTHON = "1"
+PYO3_BUILD_EXTENSION_MODULE = "1"
