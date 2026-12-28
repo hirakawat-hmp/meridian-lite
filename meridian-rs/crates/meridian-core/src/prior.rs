@@ -64,6 +64,18 @@ impl Prior {
         }
     }
 
+    /// 取りうる値の範囲 `[下限, 上限]`
+    pub(crate) fn support(&self) -> [f64; 2] {
+        match *self {
+            Self::Normal { .. } => [f64::NEG_INFINITY, f64::INFINITY],
+            Self::HalfNormal { .. } | Self::LogNormal { .. } => [0.0, f64::INFINITY],
+            Self::ShiftedLogNormal { shift, .. } => [shift, f64::INFINITY],
+            Self::Beta { .. } => [0.0, 1.0],
+            Self::Uniform { low, high } | Self::TruncatedNormal { low, high, .. } => [low, high],
+            Self::Fixed(v) => [v, v],
+        }
+    }
+
     /// 必ず正の値になるか
     pub(crate) fn is_positive(&self) -> bool {
         match *self {

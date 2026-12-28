@@ -33,10 +33,12 @@ def synthesize(df):
 
 
 def build_model(prior_type="roi", n_geos=None, n_times=None, *, controls=True, revenue=True,
-                lead=0, extra=None, media=True, add=(), **spec_args):
+                lead=0, extra=None, media=True, add=(), kpi_type="non_revenue", change=None,
+                post=None, **spec_args):
     """extra は (builder, df) を受けて builder を返す。spec_args は ModelSpec にそのまま渡す。
     lead は、先頭の何期間を広告だけの期間(KPI の期間より前)にするか。
     add は ALL_TYPES のうち足す種類。media=False なら、付属の広告を使わない。
+    change は列を作った後の df を、post は組み立てた InputData を、受け取って直すもの。
     n_geos が付属データより多いときは、地域を値をずらして複製する。
     """
     df = pd.read_csv(CSV)
@@ -63,8 +65,10 @@ def build_model(prior_type="roi", n_geos=None, n_times=None, *, controls=True, r
             "competitor_activity_score_control", "sentiment_score_control",
             *(f"{c}_spend" for c in [*channels, *RF, *ORGANIC_RF]), *NON_MEDIA,
         ]] = np.nan
+    if change:
+        df = change(df)
     builder = data_frame_input_data_builder.DataFrameInputDataBuilder(
-        kpi_type="non_revenue",
+        kpi_type=kpi_type,
         default_kpi_column="conversions",
         default_revenue_per_kpi_column="revenue_per_conversion",
     ).with_kpi(df).with_population(df)
@@ -102,7 +106,10 @@ def build_model(prior_type="roi", n_geos=None, n_times=None, *, controls=True, r
     if extra:
         builder = extra(builder, df)
     model_spec = spec.ModelSpec(media_prior_type=prior_type, **spec_args)
-    return model.Meridian(input_data=builder.build(), model_spec=model_spec)
+    data = builder.build()
+    if post:
+        data = post(data)
+    return model.Meridian(input_data=data, model_spec=model_spec)
 
 
 # ほかの種類を足したケース。それぞれ、地域別(_geo)と全国(_nat)を作る。

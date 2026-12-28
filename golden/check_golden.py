@@ -161,7 +161,10 @@ def logp(z, x):
 
 
 def main():
-    cases = sorted(path.stem for path in OUT.glob("*.npz") if "logp" in np.load(path))
+    # prep_ は前処理の端の条件で、ここで扱わない事前分布を含む
+    cases = sorted(
+        path.stem for path in OUT.glob("*.npz")
+        if "logp" in np.load(path) and not path.stem.startswith("prep_"))
     assert {"roi", "coef", "roi_small", "coef_small", "all_geo", "all_nat"} <= set(cases), cases
     failed = False
     for case in cases:

@@ -5,6 +5,7 @@
 
 引数はケース名。引数なしなら、全部のケースを別々のプロセスで並列に書き出す。
 """
+import dataclasses
 import pathlib
 import subprocess
 import sys
@@ -37,6 +38,95 @@ KINDS = {
     "orf": ("orf", "organic_rf_tensors", "organic_reach_scaled", "organic_frequency"),
 }
 SPEC_NAMES = {"media": "media", "rf": "rf", "om": "organic_media", "orf": "organic_rf"}
+
+
+def skew(df):
+    """人口を、地域ごとに大きく偏らせる。"""
+    factor = dict(zip(df["geo"].unique(), [1.0, 1e-3, 37.0, 2e4]))
+    return df.assign(population=df["population"] * df["geo"].map(factor))
+
+
+def same_across_geos(df):
+    """統制変数の1つを、どの地域も同じ値にする。"""
+    column = "sentiment_score_control"
+    first = df[df["geo"] == df["geo"].iloc[0]].set_index("time")[column]
+    return df.assign(**{column: df["time"].map(first)})
+
+
+def spend_by_channel(data):
+    """費用を、チャネルごとの合計だけにする。"""
+    changes = {
+        name: getattr(data, name).sum(["geo", "time"])
+        for name in ("media_spend", "rf_spend") if getattr(data, name) is not None
+    }
+    return dataclasses.replace(data, **changes)
+
+
+def custom_priors():
+    """種類ごと、チャネルごとに違う事前分布。"""
+    tfd = backend.tfd
+    f = lambda *v: np.array(v, np.float64) if len(v) > 1 else np.float64(v[0])
+    return prior_distribution.PriorDistribution(
+        roi_m=tfd.LogNormal(f(0.1, 0.2, 0.3, 0.4), f(0.5)),
+        roi_rf=tfd.Uniform(f(0.1), f(5.0)),
+        alpha_m=tfd.Beta(f(2, 3, 2, 5), f(3, 2, 2, 2)),
+        alpha_rf=tfd.TruncatedNormal(f(0.5), f(0.2), f(0.0), f(1.0)),
+        alpha_om=tfd.Deterministic(f(0.3)),
+        ec_m=tfd.TruncatedNormal(f(1.0), f(0.5), f(0.2), f(5.0)),
+        ec_rf=tfd.LogNormal(f(0.5), f(0.3)),
+        eta_m=tfd.HalfNormal(f(0.5, 0.6, 0.7, 0.8)),
+        slope_rf=tfd.Deterministic(f(1.5)),
+        contribution_om=tfd.Beta(f(2.0), f(50.0)),
+        contribution_n=tfd.TruncatedNormal(f(0.0), f(0.2), f(-1.0), f(1.0)),
+        beta_orf=tfd.HalfNormal(f(3.0)),
+        knot_values=tfd.Normal(f(0.0), f(2.0)),
+        sigma=tfd.HalfNormal(f(2.0)),
+        tau_g_excl_baseline=tfd.Normal(f(0.0), f(1.0)),
+        gamma_c=tfd.Normal(f(0.0, 0.5), f(1.0)),
+        xi_c=tfd.HalfNormal(f(1.0)),
+        xi_n=tfd.HalfNormal(f(2.0)),
+    )
+
+
+# 前処理の端の条件。prep_ で始まるケースは、前処理の照合にだけ使う(check_golden.py は読まない)
+CUSTOM = dict(
+    add=ALL_TYPES, organic_rf_prior_type="coefficient", max_lag=3,
+    saturation_spec={"Channel1": "none", "rf1": "none", "organic0": "none"},
+    non_media_baseline_values=[9.0, "max"], population_scaled_non_media_channels=["promo"],
+)
+CASES |= {
+    "prep_skew": dict(n_geos=4, n_times=30, add=ALL_TYPES, lead=12, change=skew),
+    "prep_knot1": dict(n_geos=3, n_times=25, knots=1),
+    "prep_knot_list": dict(
+        n_geos=3, n_times=30, knots=[22, 3, 10, 11], baseline_geo=2,
+        population_scaled_controls=["sentiment_score_control"]),
+    "prep_knot_count": dict(n_geos=1, n_times=40, knots=7),
+    "prep_total": dict(n_geos=3, n_times=25, add=("rf",), revenue=False),
+    "prep_total_nat": dict(n_geos=1, n_times=25, revenue=False, controls=False),
+    "prep_revenue": dict(n_geos=3, n_times=25, revenue=False, kpi_type="revenue"),
+    "prep_by_channel": dict(n_geos=3, n_times=25, add=("rf",), lead=4, post=spend_by_channel),
+    "prep_same_control": dict(n_geos=3, n_times=25, knots=5, change=same_across_geos),
+    "prep_custom": dict(n_geos=3, n_times=25, custom=True, **CUSTOM),
+    "prep_custom_kpi": dict(n_geos=3, n_times=25, custom=True, revenue=False, **CUSTOM),
+}
+
+
+def all_zero(df):
+    return df.assign(Channel1_impression=0.0)
+
+
+def constant_control(df):
+    return df.assign(sentiment_score_control=3.5)
+
+
+def check_rejected():
+    """本家も受け付けない入力。Rust の側は、tests/golden_prepare.rs で同じ入力がエラーになることを見る。"""
+    for change in (all_zero, constant_control):
+        try:
+            build_model(n_geos=3, n_times=25, change=change)
+        except ValueError:
+            continue
+        raise AssertionError(f"本家が {change.__name__} を受け付けた")
 
 
 def inner_prior(prior):
@@ -72,6 +162,8 @@ def treatment_inputs(ctx, eq, latents):
         if f"roi_{suffix}" in latents:
             out[f"in_{name}"] = getattr(ctx, attr).prior_denominator
             prior = inner_prior(getattr(ctx.prior_broadcast, f"roi_{suffix}"))
+            if not isinstance(prior, backend.tfd.LogNormal):
+                continue
             out[f"in_{kind}_roi_prior"] = np.array(
                 [np.ravel(prior.loc)[0], np.ravel(prior.scale)[0]])
         elif f"contribution_{suffix}" in latents:
@@ -84,9 +176,127 @@ def treatment_inputs(ctx, eq, latents):
     return out
 
 
+# 事前分布の種類の番号。tests/golden_prepare.rs と同じ並び
+PRIOR_KINDS = [
+    "normal", "half_normal", "log_normal", "shifted_log_normal", "uniform", "beta",
+    "truncated_normal", "fixed",
+]
+
+
+def describe(prior):
+    """事前分布を、要素ごとの種類の番号と、4つまでの値にする。"""
+    n = int(np.prod(prior.batch_shape))
+    dist = inner_prior(prior)
+    tfd = backend.tfd
+    if type(dist) is tfd.TransformedDistribution:
+        kind, values = "shifted_log_normal", [
+            dist.distribution.loc, dist.distribution.scale, dist.bijector.shift]
+    else:
+        kind, names = {
+            tfd.Normal: ("normal", ("loc", "scale")),
+            tfd.HalfNormal: ("half_normal", ("scale",)),
+            tfd.LogNormal: ("log_normal", ("loc", "scale")),
+            tfd.Uniform: ("uniform", ("low", "high")),
+            tfd.Beta: ("beta", ("concentration1", "concentration0")),
+            tfd.TruncatedNormal: ("truncated_normal", ("loc", "scale", "low", "high")),
+            tfd.Deterministic: ("fixed", ("loc",)),
+        }[type(dist)]
+        values = [getattr(dist, name) for name in names]
+    params = np.zeros((n, 4))
+    for i, v in enumerate(values):
+        params[:, i] = np.broadcast_to(np.asarray(v, np.float64), (n,))
+    return np.full(n, PRIOR_KINDS.index(kind), np.int64), params
+
+
+def preprocessing(mmm, args):
+    """前処理の照合に使う、生の入力、設定、本家が作った値。"""
+    ctx, data, model_spec = mmm.model_context, mmm.input_data, mmm.model_context.model_spec
+    out = {
+        "raw_kpi": data.kpi.values,
+        "raw_population": data.population.values,
+        "set_kpi_is_revenue": data.kpi_type == "revenue",
+        "out_kpi_mean": ctx.kpi_transformer.population_scaled_mean,
+        "out_total_outcome": ctx.total_outcome,
+        "out_knot_locations": np.asarray(ctx.knot_info.knot_locations, np.int64),
+    }
+    for name in ("revenue_per_kpi", "controls", "non_media_treatments"):
+        value = getattr(data, name)
+        if value is not None:
+            out[f"raw_{name}"] = value.values
+    raw = {
+        "media": ("media", None, "media_spend"), "rf": ("reach", "frequency", "rf_spend"),
+        "om": ("organic_media", None, None), "orf": ("organic_reach", "organic_frequency", None),
+    }
+    for kind, (values, frequency, spend) in raw.items():
+        if getattr(data, values) is None:
+            continue
+        out[f"raw_{kind}"] = getattr(data, values).values
+        if frequency:
+            out[f"raw_{kind}_frequency"] = getattr(data, frequency).values
+        if spend:
+            out[f"raw_{kind}_spend"] = getattr(data, spend).values
+        _, attr, _, _ = KINDS[kind]
+        transformer = getattr(getattr(ctx, attr), f"{values}_transformer")
+        out[f"out_{kind}_median"] = transformer.population_scaled_median_m
+    for name, transformer in (
+        ("controls", ctx.controls_transformer), ("non_media", ctx.non_media_transformer),
+    ):
+        if transformer is not None:
+            out[f"out_{name}_mean"] = transformer._means
+            out[f"out_{name}_stdev"] = transformer._stdevs
+
+    # 設定。既定のままのものは書かない
+    knots = args.get("knots")
+    if isinstance(knots, int):
+        out["set_knot_count"] = knots
+    elif knots is not None:
+        out["set_knot_at"] = np.array(knots, np.int64)
+    if model_spec.baseline_geo is not None:
+        out["set_baseline_geo"] = model_spec.baseline_geo
+    for kind, name in (
+        ("media", "effective_media_prior_type"), ("rf", "effective_rf_prior_type"),
+        ("om", "organic_media_prior_type"), ("orf", "organic_rf_prior_type"),
+        ("n", "non_media_treatments_prior_type"),
+    ):
+        out[f"set_coefficient_{kind}"] = getattr(model_spec, name) == "coefficient"
+    for name in ("control", "non_media"):
+        mask = getattr(ctx, f"compiled_{name}_population_scaling_id")
+        if mask is not None:
+            out[f"set_scaled_{name}"] = np.asarray(mask, bool)
+    if ctx.compiled_non_media_baseline_values is not None:
+        # (0 なら最小、1 なら最大、2 なら値, 値)
+        out["set_baseline"] = np.array([
+            [0, 0] if v == "min" else [1, 0] if v == "max" else [2, v]
+            for v in ctx.compiled_non_media_baseline_values
+        ], np.float64)
+
+    default = prior_distribution.PriorDistribution()
+    for field in dataclasses.fields(default):
+        given = getattr(model_spec.prior, field.name)
+        if not prior_distribution.distributions_are_equal(given, getattr(default, field.name)):
+            out[f"raw_prior_{field.name}_kind"], out[f"raw_prior_{field.name}_params"] = (
+                describe(given))
+    names = [
+        "knot_values", "sigma", "tau_g_excl_baseline", "gamma_c", "xi_c", "xi_n",
+        "gamma_n" if out["set_coefficient_n"] else "contribution_n",
+    ]
+    for kind, (suffix, *_) in KINDS.items():
+        total = "roi" if kind in ("media", "rf") else "contribution"
+        names += [f"{p}_{suffix}" for p in ("alpha", "ec", "eta", "slope")]
+        names.append(f"{'beta' if out[f'set_coefficient_{kind}'] else total}_{suffix}")
+    for name in names:
+        prior = getattr(ctx.prior_broadcast, name)
+        if np.prod(prior.batch_shape):
+            out[f"out_prior_{name}_kind"], out[f"out_prior_{name}_params"] = describe(prior)
+    return out
+
+
 def main(case):
     assert jax.config.jax_enable_x64, "f64 で動いていない"
-    mmm = build_model(**CASES[case])
+    args = dict(CASES[case])
+    if args.pop("custom", False):
+        args["prior"] = custom_priors()
+    mmm = build_model(**args)
     ctx = mmm.model_context
     sampler = posterior_sampler.PosteriorMCMCSampler(model_context=ctx)
     joint = sampler._get_joint_dist_sampling()
@@ -143,8 +353,12 @@ def main(case):
         "in_max_lag": ctx.model_spec.max_lag,
     }
     out |= treatment_inputs(ctx, sampler._model_equations, latents)
+    out |= preprocessing(mmm, args)
     out = {k: v for k, v in out.items() if v is not None}
     out |= {f"latent_{k}": v for k, v in latents.items()}
+    # 全部のパラメータの値を、同時分布の順に1列に並べたもの
+    out["out_values"] = np.concatenate(
+        [np.asarray(v).reshape(len(x), -1) for v in latents.values()], axis=1)
     for k in derived[0]:
         if k not in latents and k != "y":
             out[f"derived_{k}"] = np.stack([d[k] for d in derived])
@@ -162,6 +376,8 @@ def main(case):
 def all_cases():
     """4つずつ並列に書き出す。"""
     from concurrent.futures import ThreadPoolExecutor
+
+    check_rejected()
 
     def run(case):
         return subprocess.run(

@@ -1,7 +1,7 @@
 """本家の勾配が桁落ちしている成分を、60桁の十進数で計算し直す。
 
-`tests/golden_model.rs` は、この2成分だけ本家でなくこの値と比べる(基準は同じ 1e-8)。
-どちらも裾の点で、大きな値どうしの引き算になる。先に `export.py non_media_geo mixed_geo` 相当で書き出す。
+`tests/golden_model.rs` と `tests/golden_prepare.rs` は、ここに並べた成分だけ本家でなくこの値と比べる
+(基準は同じ 1e-8)。どれも裾の点で、大きな値どうしの引き算になる。先に `export.py` で書き出す。
 """
 import pathlib
 from decimal import Decimal as D, getcontext
@@ -11,7 +11,11 @@ import numpy as np
 getcontext().prec = 60
 OUT = pathlib.Path(__file__).parent / "out"
 # (ケース, 点, x の成分)
-CASES = [("non_media_geo", 8, 64), ("mixed_geo", 8, 79)]
+CASES = [
+    ("non_media_geo", 8, 64), ("mixed_geo", 8, 79), ("prep_total", 8, 59),
+    ("prep_custom", 9, 73), ("prep_custom", 9, 79),
+    ("prep_custom_kpi", 9, 73), ("prep_custom_kpi", 9, 79),
+]
 KINDS = [("media", "m"), ("rf", "rf"), ("om", "om"), ("orf", "orf")]
 dec = np.vectorize(lambda v: D(float(v)), otypes=[object])
 
@@ -28,7 +32,9 @@ def truth(case, i, j):
     kpi = dec(z["in_kpi_scaled"])
     n_geos, n_times = kpi.shape
     weights, population = dec(z["in_knot_weights"]), dec(z["in_population"])
-    revenue, stdev = dec(z["in_revenue_per_kpi"]), D(float(z["in_kpi_stdev"]))
+    # revenue_per_kpi がなければ 1
+    revenue = dec(z["in_revenue_per_kpi"] if "in_revenue_per_kpi" in z.files else np.ones(kpi.shape))
+    stdev = D(float(z["in_kpi_stdev"]))
     outcome = revenue * population[:, None] * stdev
     lag = int(z["in_max_lag"])
 
@@ -105,6 +111,11 @@ def truth(case, i, j):
     likelihood = (side[0] - side[1]) / (2 * step)
     if param.endswith("_dev"):
         return likelihood - value
+    if param == "eta_om":
+        # eta = softplus(u) で、事前分布は HalfNormal(1)
+        u = D(float(z["x"][i][j]))
+        slope = 1 / (1 + (-u).exp())
+        return (likelihood - value) * slope + (1 - slope)
     if param == "ec_rf":
         # ec = 0.1 + exp(u) で、u の事前分布は Normal(0.7, 0.4)
         u = D(float(z["x"][i][j]))

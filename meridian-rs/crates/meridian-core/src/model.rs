@@ -48,6 +48,7 @@ pub struct NonMedia<'a> {
 }
 
 /// `sigma` 以外は要素ごとに指定する。`tau` は基準の地域を除く。
+#[derive(Debug, Clone)]
 pub struct Priors {
     pub knots: Vec<Prior>,
     pub sigma: Prior,
@@ -129,6 +130,8 @@ pub struct Model {
     /// `[統制変数と施策][地域][時間]`
     data: Vec<f64>,
     linear: Vec<Linear>,
+    /// `linear` の先頭にある、統制変数の数
+    n_controls: usize,
     /// 時点ごとの (ノット k, k の重み, k+1 の重み)
     knots: Vec<(usize, f64, f64)>,
     baseline_geo: usize,
@@ -145,6 +148,37 @@ pub struct Model {
     recoded: Vec<bool>,
     /// `[統制変数と施策][地域]` `data` の時間の平均
     data_means: Vec<f64>,
+}
+
+/// 1サンプル分の、推定したパラメータから決まる値。本家の posterior に入る。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Posterior {
+    /// `[地域]` `tau_g`。基準の地域は 0
+    pub tau_g: Vec<f64>,
+    /// `[時間]` `mu_t`
+    pub mu_t: Vec<f64>,
+    /// 広告の種類ごと(`Inputs::treatments` の順)の `[チャネル]`。`beta_m`、`beta_rf` など。
+    /// 係数に事前分布を置く種類では、推定した値と同じ
+    pub beta: Vec<Vec<f64>>,
+    /// 広告の種類ごとの `[地域][チャネル]`。`beta_gm`、`beta_grf` など
+    pub beta_g: Vec<Vec<f64>>,
+    /// `[地域][統制変数]`
+    pub gamma_gc: Vec<f64>,
+    /// `[施策]` 係数に事前分布を置くときは、推定した値と同じ
+    pub gamma_n: Vec<f64>,
+    /// `[地域][施策]`
+    pub gamma_gn: Vec<f64>,
+}
+
+/// [`Model::evaluate`] に渡す点の座標
+#[derive(Clone, Copy, PartialEq)]
+enum Space {
+    /// 制約のない実数
+    Free,
+    /// NUTS が動く座標
+    Sampling,
+    /// パラメータの値そのもの(固定値を含む)。順向きの計算だけをして、勾配は求めない
+    Values,
 }
 
 /// 計算中に使う配列。1チェーンに1つ用意し、使い回す。
@@ -166,6 +200,8 @@ pub struct Workspace {
     mean_dz: Vec<f64>,
     /// `[チャネル]` 平均の (effect, η, α, ec, 傾き) での微分
     mean_d: Vec<[f64; 5]>,
+    /// `[チャネル]` 地域の係数の平均(対数正規なら、対数の平均)
+    mean: Vec<f64>,
     /// `[チャネル]` 平均への勾配
     mean_adjoint: Vec<f64>,
     /// `[統制変数と施策]` 係数の平均
@@ -382,6 +418,7 @@ impl Model {
             channels,
             data,
             linear,
+            n_controls,
             knots,
             baseline_geo: inputs.baseline_geo,
             outcome,
@@ -439,6 +476,7 @@ impl Model {
             beta: zeros(n_channels * n_geos),
             mean_dz: zeros(n_channels * n_geos),
             mean_d: vec![[0.0; 5]; n_channels],
+            mean: zeros(n_channels),
             mean_adjoint: zeros(n_channels),
             linear_mean: zeros(self.linear.len()),
             mu: zeros(n_times),
@@ -453,7 +491,50 @@ impl Model {
     /// # Panics
     /// `x` か `grad` の長さが [`Self::dim`] と違うとき。
     pub fn logp_and_grad(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64]) -> f64 {
-        self.evaluate(ws, x, grad, false)
+        assert_eq!(x.len(), self.dim);
+        assert_eq!(grad.len(), self.dim);
+        self.evaluate(ws, x, grad, Space::Free)
+    }
+
+    /// 推定した1サンプルから、残りの値を求める。`values` は [`Self::constrain`] の出力の並び。
+    ///
+    /// # Panics
+    /// `values` の長さが [`Self::n_values`] と違うとき。
+    pub fn posterior(&self, ws: &mut Workspace, values: &[f64]) -> Posterior {
+        assert_eq!(values.len(), self.priors.len());
+        self.evaluate(ws, values, &mut [], Space::Values);
+        let [n_geos, _] = self.dims;
+        let v = &ws.values;
+        let mut tau_g = v[self.at.tau..self.at.tau + n_geos - 1].to_vec();
+        tau_g.insert(self.baseline_geo, 0.0);
+        let (mut beta, mut beta_g) = (Vec::new(), Vec::new());
+        let mut first = 0;
+        for media in &self.media {
+            let n = media.dims()[2];
+            beta.push(ws.mean[first..first + n].to_vec());
+            let coefficients = &ws.beta;
+            let by_geo = |g| (first..first + n).map(move |j| coefficients[j * n_geos + g]);
+            beta_g.push((0..n_geos).flat_map(by_geo).collect());
+            first += n;
+        }
+        let (controls, non_media) = self.linear.split_at(self.n_controls);
+        let (mean_c, mean_n) = ws.linear_mean.split_at(self.n_controls);
+        let by_geo = |linear: &[Linear], mean: &[f64]| -> Vec<f64> {
+            (0..n_geos)
+                .flat_map(|g| {
+                    linear.iter().zip(mean).map(move |(l, m)| m + v[l.xi] * v[l.z + g * l.stride])
+                })
+                .collect()
+        };
+        Posterior {
+            tau_g,
+            mu_t: ws.mu.clone(),
+            beta,
+            beta_g,
+            gamma_gc: by_geo(controls, mean_c),
+            gamma_n: mean_n.to_vec(),
+            gamma_gn: by_geo(non_media, mean_n),
+        }
     }
 
     /// NUTS が動く座標 `y` での対数密度と勾配。[`Self::logp_and_grad`] の座標から、次の2つを替える。
@@ -475,7 +556,9 @@ impl Model {
     /// # Panics
     /// `y` か `grad` の長さが [`Self::dim`] と違うとき。
     pub fn sampling_logp_and_grad(&self, ws: &mut Workspace, y: &[f64], grad: &mut [f64]) -> f64 {
-        self.evaluate(ws, y, grad, true)
+        assert_eq!(y.len(), self.dim);
+        assert_eq!(grad.len(), self.dim);
+        self.evaluate(ws, y, grad, Space::Sampling)
     }
 
     /// NUTS が動く座標の点を、[`Self::logp_and_grad`] の座標に戻して `x` に書く。
@@ -484,7 +567,9 @@ impl Model {
     /// `y` か `x` の長さが [`Self::dim`] と違うとき。
     pub fn to_original(&self, ws: &mut Workspace, y: &[f64], x: &mut [f64]) {
         // `x` は勾配の置き場に使ってから、上書きする
-        self.evaluate(ws, y, x, true);
+        assert_eq!(y.len(), self.dim);
+        assert_eq!(x.len(), self.dim);
+        self.evaluate(ws, y, x, Space::Sampling);
         let free = self.priors.iter().zip(&self.recoded).zip(&ws.values);
         let free = free.filter(|((p, _), _)| !matches!(p, Prior::Fixed(_)));
         for ((x, y), ((_, &recoded), value)) in x.iter_mut().zip(y).zip(free) {
@@ -492,9 +577,9 @@ impl Model {
         }
     }
 
-    fn evaluate(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64], sampling: bool) -> f64 {
-        assert_eq!(x.len(), self.dim);
-        assert_eq!(grad.len(), self.dim);
+    /// 長さは呼ぶ側で確かめる。`Space::Values` では `grad` を使わず、戻り値に意味はない。
+    fn evaluate(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64], space: Space) -> f64 {
+        let sampling = space == Space::Sampling;
         let [n_geos, n_times] = self.dims;
         let cells = n_geos * n_times;
         let normal = n_geos == 1;
@@ -506,20 +591,24 @@ impl Model {
 
         let mut logp = self.constant;
         let mut free = x.iter().zip(grad.iter_mut());
-        let slots = self.priors.iter().zip(&mut ws.values).zip(&mut ws.dvalues);
-        for (i, ((prior, value), dvalue)) in slots.enumerate() {
-            if let Prior::Fixed(v) = *prior {
-                *value = v;
-            } else {
-                let (u, grad) = free.next().unwrap();
-                if sampling && self.recoded[i] {
-                    // 元の値はほかのパラメータが決まってから求め、事前分布もそのときに足す
-                    (*value, *dvalue, *grad) = (*u, 1.0, 0.0);
+        if space == Space::Values {
+            ws.values.copy_from_slice(x);
+        } else {
+            let slots = self.priors.iter().zip(&mut ws.values).zip(&mut ws.dvalues);
+            for (i, ((prior, value), dvalue)) in slots.enumerate() {
+                if let Prior::Fixed(v) = *prior {
+                    *value = v;
                 } else {
-                    let e = prior.eval(*u);
-                    (*value, *dvalue) = (e.value, e.dvalue);
-                    logp += e.logp;
-                    *grad = e.dlogp;
+                    let (u, grad) = free.next().unwrap();
+                    if sampling && self.recoded[i] {
+                        // 元の値はほかのパラメータが決まってから求め、事前分布もそのときに足す
+                        (*value, *dvalue, *grad) = (*u, 1.0, 0.0);
+                    } else {
+                        let e = prior.eval(*u);
+                        (*value, *dvalue) = (e.value, e.dvalue);
+                        logp += e.logp;
+                        *grad = e.dlogp;
+                    }
                 }
             }
         }
@@ -627,6 +716,7 @@ impl Model {
                     effect.ln() + total.ln() - sum.ln()
                 }
             };
+            ws.mean[j] = mean;
             if normal {
                 beta.iter_mut().for_each(|b| *b += mean);
             } else {
@@ -702,6 +792,9 @@ impl Model {
 
         for (mu, &(k, w0, w1)) in ws.mu.iter_mut().zip(&self.knots) {
             *mu = w0 * v[k] + if w1 != 0.0 { w1 * v[k + 1] } else { 0.0 };
+        }
+        if space == Space::Values {
+            return logp;
         }
         ws.dmu.fill(0.0);
         ws.mean_adjoint.fill(0.0);

@@ -5,11 +5,11 @@
 ```sh
 cd golden
 uv sync
-uv run python export.py            # 全部のケースを out/*.npz に。4つずつ並列で約2分
-uv run python export.py all_geo    # 1つだけ。roi、coef、*_small、large と、common.py の TYPE_CASES の _geo、_nat
+uv run python export.py            # 全部のケースを out/*.npz に。4つずつ並列で約3分
+uv run python export.py all_geo    # 1つだけ。roi、coef、*_small、large と、common.py の TYPE_CASES の _geo、_nat、前処理の端の条件の prep_*
 uv run python export_media.py      # out/media.npz。Adstock と Hill の端の条件
 uv run python check_golden.py      # 正解データを NumPy だけで検算(全部の書き出し後)
-uv run python truth.py             # 本家の勾配が桁落ちする2成分を、60桁の十進数で計算し直す
+uv run python truth.py             # 勾配が桁落ちする成分を、60桁の十進数で計算し直す
 uv run python profile_stock.py     # 本家の勾配の時間と回数。large を付けると、大きいモデルの時間
 ```
 
@@ -23,5 +23,7 @@ uv run --no-sync python check_install.py          # 全部。約1分半
 uv run --no-sync python check_install.py base     # 組ごと(base、geo、nat)。どれも1分以内
 uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_types、fallback、all_geo、rf_nat など)
 ```
+
+各ケースには生の入力、設定、本家の前処理の値も入る。Rust の前処理と後処理は `tests/golden_prepare.rs` が照合する。
 
 `data/geo_media.csv` は Meridian に付属する模擬データ(Apache-2.0、https://github.com/google/meridian)。リーチとフリークエンシー、オーガニック、広告以外の施策は付属しないので、`common.py` の `synthesize` が、乱数の種を固定してこのデータから作る。`out/` は git に入れず、上のコマンドで作り直す。
