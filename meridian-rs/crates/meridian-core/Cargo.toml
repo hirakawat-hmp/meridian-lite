@@ -13,6 +13,8 @@ serde = ["dep:serde"]
 [dependencies]
 libm = "0.2"
 nuts-rs = { version = "0.19.1", default-features = false }
+# 推定に使う CPU の命令を、実行時に選ぶ。nuts-rs と同じもの
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"] }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]

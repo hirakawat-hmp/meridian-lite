@@ -1,7 +1,9 @@
 //! 広告の変換。Adstock(幾何減衰)をかけてから Hill をかける。
 //! リーチとフリークエンシーは、順が逆で Hill(フリークエンシー) × リーチ に Adstock をかける。
 
-use std::fmt;
+use std::{array::from_fn, fmt};
+
+use crate::lanes::{self, LANES as WIDE, Quad};
 
 /// スケーリング済みの広告量。
 ///
@@ -21,7 +23,14 @@ pub struct Media {
     log_frequency: Vec<f64>,
     /// `[チャネル]` ln(フリークエンシー) の最大。リーチとフリークエンシーでなければ空
     max_log: Vec<f64>,
-    /// ec の微分から、値の定数倍を除いてよいか。[`Self::hill_adstock`] を参照
+    /// `[チャネル]` 広告量の最大
+    max: Vec<f64>,
+    /// `[チャネル]` 最大が、0 でない値の中央値の1万倍を超えるか
+    spiky: Vec<bool>,
+    /// `padded` と `log_frequency` を、`[チャネル][4地域][時間]` に並べたもの。先頭に1時点足す
+    x: Vec<Quad>,
+    log: Vec<Quad>,
+    /// ec の微分から、値の定数倍を除いてよいか。[`Self::respond`] を参照
     scale_free: bool,
 }
 
@@ -96,8 +105,31 @@ impl Media {
             hill,
             log_frequency: Vec::new(),
             max_log: Vec::new(),
+            max: Vec::new(),
+            spiky: Vec::new(),
+            x: Vec::new(),
+            log: Vec::new(),
             scale_free: false,
-        })
+        }
+        .packed())
+    }
+
+    /// `padded` と `log_frequency` から、4地域ずつ並べた列を作る
+    fn packed(mut self) -> Self {
+        let channel = self.n_geos * self.row();
+        let split =
+            |v: &[f64]| v.chunks_exact(channel).flat_map(|v| pack(v, self.n_geos, 1)).collect();
+        (self.x, self.log) = (split(&self.padded), split(&self.log_frequency));
+        let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+        self.max = self.padded.chunks_exact(channel).map(max).collect();
+        let median = |v: &[f64]| {
+            let mut v: Vec<f64> = v.iter().copied().filter(|v| *v > 0.0).collect();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let medians = self.padded.chunks_exact(channel).map(median);
+        self.spiky = self.max.iter().zip(medians).map(|(max, m)| *max > 1e4 * m).collect();
+        self
     }
 
     /// Hill を使うチャネルを指定する。使わないチャネルは Adstock だけになる。
@@ -142,7 +174,7 @@ impl Media {
             .map(|c| c.iter().copied().fold(0.0, f64::max))
             .collect();
         media.log_frequency = log_frequency;
-        Ok(media)
+        Ok(media.packed())
     }
 
     /// リーチとフリークエンシーか
@@ -246,88 +278,112 @@ impl Media {
         }
     }
 
-    /// Adstock と Hill をかけた値 `h` と、その α での微分 `dh` を、`[チャネル][地域][時間]` の順で書く。
+    /// 変換後の値を `[チャネル][地域][時間]` の順で返す。推定と同じ計算を確かめるためのもの
+    /// (AVX2 への切り替えだけは通らない)。
     ///
     /// # Panics
-    /// リーチとフリークエンシーのとき。`params` の数や、出力の長さが合わないとき。
-    pub fn adstock_hill(&self, params: &[ChannelParams], h: &mut [f64], dh: &mut [f64]) {
-        assert!(!self.is_reach_frequency());
+    /// `params` の数が合わないとき。
+    pub fn respond_all(&self, params: &[ChannelParams]) -> Vec<f64> {
         assert_eq!(params.len(), self.n_channels);
-        assert_eq!(h.len(), self.output_len());
-        assert_eq!(dh.len(), self.output_len());
-        for (i, x) in self.padded.chunks_exact(self.row()).enumerate() {
-            let range = i * self.n_times..(i + 1) * self.n_times;
-            let m = i / self.n_geos;
-            channel(
-                x,
-                self.window,
-                &params[m],
-                self.hill[m],
-                &mut h[range.clone()],
-                &mut dh[range],
-            );
+        let block = || vec![Quad::default(); self.n_times];
+        let [mut h, mut dh, mut dec, mut dslope] = [block(), block(), block(), block()];
+        let (w, mut scratch) = (block(), Scratch::default());
+        let mut out = Vec::with_capacity(self.output_len());
+        for (m, p) in params.iter().enumerate() {
+            for g in 0..self.n_geos {
+                if g % WIDE == 0 {
+                    let d = [&mut dec[..], &mut dslope];
+                    self.respond(m, g / WIDE, p, &w, &mut h, &mut dh, d, &mut scratch);
+                }
+                out.extend(h.iter().map(|h| h[g % WIDE]));
+            }
         }
+        out
     }
 
-    /// リーチとフリークエンシー版の [`Self::adstock_hill`]。
-    /// `d` は、α、ec、傾きでの微分。`scratch` は作業用で、長さは何でもよい。
+    /// 4地域分(`b` 組目)の1チャネルの、変換後の値 `h` と、その α での微分 `dh`。
+    /// `dec` と `dslope` は ec と傾きでの微分で、RF だけが使う。ほかでは長さ 0 でよい。
+    /// 傾き 1 の Hill では、`w` との内積([`lanes::dots`] と同じ)も一緒に求めて返す。
     ///
-    /// [`Model`](crate::Model) の中で、係数の大きさを別に解くチャネルは、ec がどのフリークエンシーより
-    /// 大きい間、ec の微分として `微分 + 傾き / ec × h` を書く。定数倍の項は勾配で打ち消し合うので、
-    /// 先に除くと桁落ちしない。
-    ///
-    /// # Panics
-    /// リーチとフリークエンシーでないとき。`params` の数や、出力の長さが合わないとき。
-    pub fn hill_adstock(
+    /// 係数の大きさを別に解くモデルでは、ec がどのフリークエンシーより大きい間、ec の微分として
+    /// `微分 + 傾き / ec × h` を書く。定数倍の項は勾配で打ち消し合うので、先に除くと桁落ちしない。
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn respond(
         &self,
-        params: &[ChannelParams],
-        h: &mut [f64],
-        d: [&mut [f64]; 3],
-        scratch: &mut Vec<f64>,
-    ) {
-        assert!(self.is_reach_frequency());
-        assert_eq!(params.len(), self.n_channels);
-        let [dalpha, dec, dslope] = d;
-        for out in [&*h, &*dalpha, &*dec, &*dslope] {
-            assert_eq!(out.len(), self.output_len());
-        }
-        let row = self.row();
-        scratch.resize(3 * row, 0.0);
-        let (q, rest) = scratch.split_at_mut(row);
-        let (qp, qpl) = rest.split_at_mut(row);
-        let rows = self.padded.chunks_exact(row).zip(self.log_frequency.chunks_exact(row));
-        for (i, (x, log)) in rows.enumerate() {
-            let range = i * self.n_times..(i + 1) * self.n_times;
-            let m = i / self.n_geos;
-            let p = &params[m];
-            let decay = Decay::new(self.window, p.alpha);
-            let (h, dalpha) = (&mut h[range.clone()], &mut dalpha[range.clone()]);
-            let (dec, dslope) = (&mut dec[range.clone()], &mut dslope[range]);
-            if !self.hill[m] {
-                decay.run(x, h, Some(dalpha));
-                dec.fill(0.0);
-                dslope.fill(0.0);
-                continue;
-            }
-            // Hill の値 σ(u)、u = 傾き × (ln f - ln ec) に、リーチを掛けた列と、その微分のもと
+        m: usize,
+        b: usize,
+        p: &ChannelParams,
+        w: &[Quad],
+        h: &mut [Quad],
+        dh: &mut [Quad],
+        [dec, dslope]: [&mut [Quad]; 2],
+        scratch: &mut Scratch,
+    ) -> Option<[Quad; 3]> {
+        let decay = lanes::Decay::new(self.window, p.alpha);
+        let row = self.row() + 1;
+        let range = (m * self.n_geos.div_ceil(WIDE) + b) * row..;
+        let x = &self.x[range.clone()][..row];
+        if !self.hill[m] {
+            lanes::decay(&decay, self.spiky[m], x, h, Some(dh));
+            dec.fill(Quad::default());
+            dslope.fill(Quad::default());
+        } else if self.is_reach_frequency() {
+            let log = &self.log[range][..row];
             let log_ec = p.ec.ln();
             let one = if self.scale_free && log_ec > self.max_log[m] { 0.0 } else { 1.0 };
-            for k in 0..row {
-                let l = log[k] - log_ec;
-                let s = 1.0 / (1.0 + (-p.slope * l).exp());
-                q[k] = x[k] * s;
-                qp[k] = q[k] * (one - s);
-                qpl[k] = q[k] * (1.0 - s) * l;
+            let [q, qe, qs] = &mut scratch.bent;
+            for v in [&mut *q, qe, qs] {
+                v.resize(row, Quad::default());
             }
-            decay.run(q, h, Some(dalpha));
-            decay.run(qp, dec, None);
-            decay.run(qpl, dslope, None);
-            dec.iter_mut().for_each(|v| *v *= -p.slope / p.ec);
+            lanes::bend(p.slope, log_ec, one, x, log, [q, qe, qs]);
+            lanes::decay(&decay, self.spiky[m], q, h, Some(dh));
+            lanes::decay(&decay, self.spiky[m], qe, dec, None);
+            lanes::decay(&decay, self.spiky[m], qs, dslope, None);
+            let scale = -p.slope / p.ec;
+            dec.iter_mut().for_each(|v| v.iter_mut().for_each(|v| *v *= scale));
+        } else if p.slope == 1.0 && self.max[m] <= 1e4 * p.ec && (1e-60..1e60).contains(&p.ec) {
+            // 引き算の誤差による h のずれが、1e-12 ほどに収まる範囲だけ
+            return Some(lanes::ratio(&decay, p.ec, x, w, h, dh));
+        } else {
+            // 4に満たない分に、前回の値(NaN もありうる)を残さない
+            h.fill(Quad::default());
+            dh.fill(Quad::default());
+            for k in 0..WIDE.min(self.n_geos - b * WIDE) {
+                let x = &self.padded[(m * self.n_geos + b * WIDE + k) * self.row()..][..self.row()];
+                let [a, da] = &mut scratch.one;
+                a.resize(self.n_times, 0.0);
+                da.resize(self.n_times, 0.0);
+                channel(x, self.window, p, true, a, da);
+                for t in 0..self.n_times {
+                    (h[t][k], dh[t][k]) = (a[t], da[t]);
+                }
+            }
         }
+        None
     }
 }
 
-pub(crate) const LANES: usize = 8;
+/// [`Media::respond`] の作業用
+#[derive(Default)]
+pub(crate) struct Scratch {
+    bent: [Vec<Quad>; 3],
+    one: [Vec<f64>; 2],
+}
+
+/// `[地域][時間]` を、4地域ずつ `[4地域][時間]` に並べる。先頭に `before` 時点を足し、
+/// 足した時点と、4に満たない地域は 0 にする。
+pub(crate) fn pack(v: &[f64], n_geos: usize, before: usize) -> Vec<Quad> {
+    let n = v.len() / n_geos;
+    let at =
+        |g: usize, t: usize| if g < n_geos && t >= before { v[g * n + t - before] } else { 0.0 };
+    (0..n_geos.div_ceil(WIDE))
+        .flat_map(|b| (0..before + n).map(move |t| from_fn(|k| at(b * WIDE + k, t))))
+        .collect()
+}
+
+/// 1地域ずつ計算するときに、まとめる時点の数
+const LANES: usize = 8;
 
 /// 系列 `x` の前には広告がないとして、Adstock をかける。
 pub(crate) fn adstock(max_lag: usize, alpha: f64, x: &[f64], out: &mut [f64]) {

@@ -1,8 +1,12 @@
 //! 対数事後密度と勾配。数式は `docs/meridian/model.md`。
 
-use std::{f64::consts::PI, fmt, ops::Range};
+use std::{array::from_fn, f64::consts::PI, fmt, ops::Range};
 
-use crate::{ChannelParams, Media, Prior, media::LANES};
+use crate::{
+    ChannelParams, Media, Prior,
+    lanes::{self, LANES, Quad},
+    media::{Scratch, pack},
+};
 
 /// スケーリング済みの入力。配列は行優先で、括弧の順に並べる。
 pub struct Inputs<'a> {
@@ -124,19 +128,22 @@ struct Solve {
 }
 
 pub struct Model {
-    kpi: Vec<f64>,
+    /// `[4地域][時間]`
+    kpi: Vec<Quad>,
     media: Vec<Media>,
     channels: Vec<Channel>,
-    /// `[統制変数と施策][地域][時間]`
-    data: Vec<f64>,
+    /// `[4地域][統制変数と施策][時間]`
+    data: Vec<Quad>,
     linear: Vec<Linear>,
     /// `linear` の先頭にある、統制変数の数
     n_controls: usize,
     /// 時点ごとの (ノット k, k の重み, k+1 の重み)
     knots: Vec<(usize, f64, f64)>,
     baseline_geo: usize,
-    /// `[地域][時間]`。ROI も貢献度もなければ空
-    outcome: Vec<f64>,
+    /// `[4地域][時間]`。ROI も貢献度もなければ 0
+    outcome: Vec<Quad>,
+    /// `[4地域]` 地域があれば 1、なければ 0
+    on: Vec<Quad>,
     priors: Vec<Prior>,
     at: Layout,
     dims: [usize; 2],
@@ -187,13 +194,19 @@ pub struct Workspace {
     dvalues: Vec<f64>,
     adjoint: Vec<f64>,
     params: Vec<ChannelParams>,
-    /// `[チャネル][地域][時間]` 変換後の値と、その α での微分
-    h: Vec<f64>,
-    dh: Vec<f64>,
-    /// `[RF のチャネル][地域][時間]` ec と傾きでの微分
-    dec: Vec<f64>,
-    dslope: Vec<f64>,
-    scratch: Vec<f64>,
+    /// `[4地域][チャネル][時間]` 変換後の値と、その α での微分
+    h: Vec<Quad>,
+    dh: Vec<Quad>,
+    /// `[4地域][RF のチャネル][時間]` ec と傾きでの微分
+    dec: Vec<Quad>,
+    dslope: Vec<Quad>,
+    scratch: Scratch,
+    /// `[チャネル][地域]` 成果の重みでの、h と、その α、ec、傾きでの微分の合計
+    moments: Vec<[f64; 4]>,
+    /// `[チャネル][地域]` h の合計
+    sums: Vec<f64>,
+    /// 予測値から引く列の、4地域ずつの係数。符号は逆
+    coef: Vec<Quad>,
     /// `[チャネル][地域]` 広告の係数
     beta: Vec<f64>,
     /// `[チャネル][地域]` 平均の z での微分
@@ -207,9 +220,9 @@ pub struct Workspace {
     /// `[統制変数と施策]` 係数の平均
     linear_mean: Vec<f64>,
     mu: Vec<f64>,
-    dmu: Vec<f64>,
-    /// `[地域][時間]`
-    residual: Vec<f64>,
+    dmu: Vec<Quad>,
+    /// `[4地域][時間]`
+    residual: Vec<Quad>,
     /// `[地域]` 組み替えで使う、広告と統制変数などの寄与の時間の平均
     level: Vec<f64>,
 }
@@ -238,7 +251,7 @@ impl Model {
         finite(inputs.kpi, "kpi")?;
         finite(inputs.controls, "controls")?;
         require(p.sigma.is_positive(), "sigma")?;
-        let outcome = match inputs.outcome_per_kpi {
+        let mut outcome = match inputs.outcome_per_kpi {
             None => Vec::new(),
             Some(outcome) => {
                 shape(outcome.len() == cells, "outcome_per_kpi")?;
@@ -409,11 +422,18 @@ impl Model {
         }
         let data_means =
             data.chunks_exact(n_times).map(|v| v.iter().sum::<f64>() / n_times as f64).collect();
+        let columns: Vec<Vec<Quad>> =
+            data.chunks_exact(cells).map(|v| pack(v, n_geos, 0)).collect();
+        let data = (0..n_geos.div_ceil(LANES) * n_times)
+            .step_by(n_times)
+            .flat_map(|at| columns.iter().flat_map(move |v| v[at..at + n_times].iter().copied()))
+            .collect();
+        outcome.resize(cells, 0.0);
         Ok(Self {
             centered,
             recoded,
             data_means,
-            kpi: inputs.kpi.to_vec(),
+            kpi: pack(inputs.kpi, n_geos, 0),
             media,
             channels,
             data,
@@ -421,7 +441,8 @@ impl Model {
             n_controls,
             knots,
             baseline_geo: inputs.baseline_geo,
-            outcome,
+            outcome: pack(&outcome, n_geos, 0),
+            on: pack(&vec![1.0; n_geos], n_geos, 0),
             dim: priors.iter().filter(|p| !matches!(p, Prior::Fixed(_))).count(),
             constant: priors.iter().map(Prior::constant).sum::<f64>()
                 - 0.5 * cells as f64 * (2.0 * PI).ln(),
@@ -482,17 +503,20 @@ impl Model {
         let n_channels = self.channels.len();
         let n_rf = self.channels.iter().filter(|c| c.rf.is_some()).count();
         let zeros = |n| vec![0.0; n];
-        let series = n_channels * n_geos * n_times;
+        let quads = |n: usize| vec![Quad::default(); n * n_geos.div_ceil(LANES) * n_times];
         Workspace {
             values: zeros(self.priors.len()),
             dvalues: zeros(self.priors.len()),
             adjoint: zeros(self.priors.len()),
             params: Vec::with_capacity(n_channels),
-            h: zeros(series),
-            dh: zeros(series),
-            dec: zeros(n_rf * n_geos * n_times),
-            dslope: zeros(n_rf * n_geos * n_times),
-            scratch: Vec::new(),
+            h: quads(n_channels),
+            dh: quads(n_channels),
+            dec: quads(n_rf),
+            dslope: quads(n_rf),
+            scratch: Scratch::default(),
+            moments: vec![[0.0; 4]; n_channels * n_geos],
+            sums: zeros(n_channels * n_geos),
+            coef: Vec::new(),
             beta: zeros(n_channels * n_geos),
             mean_dz: zeros(n_channels * n_geos),
             mean_d: vec![[0.0; 5]; n_channels],
@@ -500,8 +524,8 @@ impl Model {
             mean_adjoint: zeros(n_channels),
             linear_mean: zeros(self.linear.len()),
             mu: zeros(n_times),
-            dmu: zeros(n_times),
-            residual: zeros(n_geos * n_times),
+            dmu: vec![Quad::default(); n_times],
+            residual: quads(1),
             level: zeros(n_geos),
         }
     }
@@ -598,7 +622,31 @@ impl Model {
     }
 
     /// 長さは呼ぶ側で確かめる。`Space::Values` では `grad` を使わず、戻り値に意味はない。
+    ///
+    /// AVX2 と FMA がある CPU では、それを使って作った方を選ぶ。丸め方が違うので、値は CPU によって
+    /// 最後の数桁が変わる。
     fn evaluate(&self, ws: &mut Workspace, x: &[f64], grad: &mut [f64], space: Space) -> f64 {
+        // クロージャで渡すと、中身が別の関数になり、AVX2 用に作られない
+        struct Evaluate<'a>(&'a Model, &'a mut Workspace, &'a [f64], &'a mut [f64], Space);
+        impl pulp::WithSimd for Evaluate<'_> {
+            type Output = f64;
+            #[inline(always)]
+            fn with_simd<S: pulp::Simd>(self, _: S) -> f64 {
+                let Self(model, ws, x, grad, space) = self;
+                model.evaluate_inline(ws, x, grad, space)
+            }
+        }
+        pulp::Arch::new().dispatch(Evaluate(self, ws, x, grad, space))
+    }
+
+    #[inline(always)]
+    fn evaluate_inline(
+        &self,
+        ws: &mut Workspace,
+        x: &[f64],
+        grad: &mut [f64],
+        space: Space,
+    ) -> f64 {
         let sampling = space == Space::Sampling;
         let [n_geos, n_times] = self.dims;
         let cells = n_geos * n_times;
@@ -643,42 +691,45 @@ impl Model {
             ec: v[c.ec],
             slope: v[c.slope],
         }));
-        let (mut first, mut first_rf) = (0, 0);
-        for media in &self.media {
-            let n = media.dims()[2];
-            let params = &ws.params[first..first + n];
-            let range = first * cells..(first + n) * cells;
-            let (h, dh) = (&mut ws.h[range.clone()], &mut ws.dh[range]);
-            if media.is_reach_frequency() {
-                let rf = first_rf * cells..(first_rf + n) * cells;
-                let d = [dh, &mut ws.dec[rf.clone()], &mut ws.dslope[rf]];
-                media.hill_adstock(params, h, d, &mut ws.scratch);
-                first_rf += n;
-            } else {
-                media.adstock_hill(params, h, dh);
+        let groups = n_geos.div_ceil(LANES);
+        let n_channels = self.channels.len();
+        let n_rf = ws.dec.len() / (groups * n_times);
+        let block = |b: usize| b * n_times..(b + 1) * n_times;
+        // Σ w × (h、h の α、ec、傾きでの微分)。`dots` は Σ w × (h、dh、h²)
+        let moments = |c: &Channel,
+                       p: &ChannelParams,
+                       dots: Option<[Quad; 3]>,
+                       w: &[Quad],
+                       [h, dh, dec, dslope]: [&[Quad]; 4]|
+         -> [Quad; 4] {
+            if c.rf.is_some() {
+                return [h, dh, dec, dslope].map(|x| lanes::dot(w, x));
             }
-            first += n;
-        }
-        let series = |g: usize| g * n_times..(g + 1) * n_times;
-
-        // Σ w × (h、h の α、ec、傾きでの微分)
-        let moments = |j: usize, g: usize, w: &[f64]| -> [f64; 4] {
-            let c = &self.channels[j];
-            let range = (j * n_geos + g) * n_times..(j * n_geos + g + 1) * n_times;
-            let [h, dh, hh] = dots(w, &ws.h[range.clone()], &ws.dh[range]);
-            match c.rf {
-                Some(k) => {
-                    let range = (k * n_geos + g) * n_times..(k * n_geos + g + 1) * n_times;
-                    [h, dh, dot(w, &ws.dec[range.clone()]), dot(w, &ws.dslope[range])]
-                }
-                None => {
-                    // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
-                    let p = &ws.params[j];
-                    let factor = if c.hill { -p.slope / p.ec } else { 0.0 };
-                    [h, dh, factor * (h - hh), 0.0]
-                }
-            }
+            let [h, dh, hh] = dots.unwrap_or_else(|| lanes::dots(w, h, dh));
+            // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
+            let factor = if c.hill { -p.slope / p.ec } else { 0.0 };
+            [h, dh, from_fn(|k| factor * (h[k] - hh[k])), Quad::default()]
         };
+        for b in 0..groups {
+            let w = &self.outcome[block(b)];
+            let mut channels = self.channels.iter().zip(&ws.params).enumerate();
+            for media in &self.media {
+                for (m, (j, (c, p))) in channels.by_ref().take(media.dims()[2]).enumerate() {
+                    let at = block(b * n_channels + j);
+                    let (h, dh) = (&mut ws.h[at.clone()], &mut ws.dh[at]);
+                    let rf = c.rf.map_or(0..0, |k| block(b * n_rf + k));
+                    let (dec, dslope) = (&mut ws.dec[rf.clone()], &mut ws.dslope[rf]);
+                    let sums =
+                        media.respond(m, b, p, w, h, dh, [&mut *dec, dslope], &mut ws.scratch);
+                    let sum = lanes::sum(h);
+                    let m = moments(c, p, sums, w, [h, dh, dec, dslope]);
+                    for (k, g) in (b * LANES..n_geos).take(LANES).enumerate() {
+                        ws.sums[j * n_geos + g] = sum[k];
+                        ws.moments[j * n_geos + g] = m.map(|m| m[k]);
+                    }
+                }
+            }
+        }
 
         // 地域ごとの係数。ROI と貢献度のときは、その値になる平均を逆算する。
         // 係数は、正規なら 平均 + η z、対数正規なら exp(平均 + η z)。
@@ -700,7 +751,7 @@ impl Model {
                     // 平均 = (増分の合計 - η Σ M z) / Σ M
                     let (mut sum, mut sum_z) = (0.0, 0.0);
                     for (g, m) in mean_dz.iter_mut().enumerate() {
-                        *m = moments(j, g, &self.outcome[series(g)])[0];
+                        *m = ws.moments[j * n_geos + g][0];
                         sum += *m;
                         sum_z += *m * z(g);
                     }
@@ -709,7 +760,7 @@ impl Model {
                     // 全国モデルだけなので、地域はもう一度回っても軽い
                     let mut theta = [0.0; 3];
                     for (g, beta) in beta.iter().enumerate() {
-                        let [_, a, e, s] = moments(j, g, &self.outcome[series(g)]);
+                        let [_, a, e, s] = ws.moments[j * n_geos + g];
                         for (t, d) in theta.iter_mut().zip([a, e, s]) {
                             *t -= d * (mean + beta) / sum;
                         }
@@ -722,7 +773,7 @@ impl Model {
                     // 平均 = ln(増分の合計) - ln Σ M exp(η z)
                     let (mut sum, mut sum_z, mut theta) = (0.0, 0.0, [0.0; 3]);
                     for (g, (beta, via)) in beta.iter().zip(&mut *mean_dz).enumerate() {
-                        let [h, a, e, s] = moments(j, g, &self.outcome[series(g)]);
+                        let [h, a, e, s] = ws.moments[j * n_geos + g];
                         *via = h * beta;
                         sum += *via;
                         sum_z += *via * z(g);
@@ -780,10 +831,7 @@ impl Model {
         if centered {
             for (g, level) in ws.level.iter_mut().enumerate() {
                 let media: f64 = (0..self.channels.len())
-                    .map(|j| {
-                        let i = (j * n_geos + g) * n_times;
-                        ws.beta[j * n_geos + g] * ws.h[i..i + n_times].iter().sum::<f64>()
-                    })
+                    .map(|j| ws.beta[j * n_geos + g] * ws.sums[j * n_geos + g])
                     .sum();
                 let linear: f64 = (self.linear.iter().zip(&ws.linear_mean).enumerate())
                     .map(|(i, (l, mean))| {
@@ -816,37 +864,41 @@ impl Model {
         if space == Space::Values {
             return logp;
         }
-        ws.dmu.fill(0.0);
+        ws.dmu.fill(Quad::default());
         ws.mean_adjoint.fill(0.0);
 
         let sigma = v[at.sigma];
         let precision = 1.0 / (sigma * sigma);
         let mut squares = 0.0;
-        for g in 0..n_geos {
-            let tau_at = tau_index(g);
-            let tau = tau_at.map_or(0.0, |i| v[i]);
-            let r = &mut ws.residual[series(g)];
-            for ((r, y), mu) in r.iter_mut().zip(&self.kpi[series(g)]).zip(&ws.mu) {
-                *r = y - tau - mu;
-            }
-            for j in 0..self.channels.len() {
-                let i = (j * n_geos + g) * n_times;
-                subtract(r, ws.beta[j * n_geos + g], &ws.h[i..i + n_times]);
-            }
-            let data = |i: usize| &self.data[(i * n_geos + g) * n_times..][..n_times];
-            for (i, (l, mean)) in self.linear.iter().zip(&ws.linear_mean).enumerate() {
-                subtract(r, mean + v[l.xi] * v[l.z + g * l.stride], data(i));
-            }
+        // 4地域分の値を、地域ごとに求める。埋め草は 0
+        let lane = |b: usize, f: &dyn Fn(usize) -> f64| {
+            from_fn(|k| if b * LANES + k < n_geos { f(b * LANES + k) } else { 0.0 })
+        };
+        for b in 0..groups {
+            let r = &mut ws.residual[block(b)];
+            let tau = lane(b, &|g| tau_index(g).map_or(0.0, |i| v[i]));
+            lanes::residual(r, &self.kpi[block(b)], &tau, &ws.mu);
+            ws.coef.clear();
+            ws.coef.extend((0..n_channels).map(|j| lane(b, &|g| -ws.beta[j * n_geos + g])));
+            lanes::add_rows(r, &ws.coef, &ws.h[b * n_channels * n_times..]);
+            ws.coef.clear();
+            let linear = self.linear.iter().zip(&ws.linear_mean);
+            ws.coef.extend(
+                linear.map(|(l, mean)| lane(b, &|g| -(mean + v[l.xi] * v[l.z + g * l.stride]))),
+            );
+            lanes::add_rows(r, &ws.coef, &self.data[b * self.linear.len() * n_times..]);
 
             // ここから逆向き。r / σ² が、予測値への勾配。
-            let (sum, square) = sum_and_square(r);
-            squares += square;
-            if let Some(i) = tau_at {
-                adjoint[i] += sum * precision;
+            let [sum, square] = lanes::finish(r, &self.on[b], &mut ws.dmu);
+            for (k, g) in (b * LANES..n_geos).take(LANES).enumerate() {
+                squares += square[k];
+                if let Some(i) = tau_index(g) {
+                    adjoint[i] += sum[k] * precision;
+                }
             }
-            ws.dmu.iter_mut().zip(&*r).for_each(|(d, r)| *d += r);
         }
         for (d, &(k, w0, w1)) in ws.dmu.iter().zip(&self.knots) {
+            let d = d.iter().sum::<f64>();
             adjoint[at.knots.start + k] += d * precision * w0;
             if w1 != 0.0 {
                 adjoint[at.knots.start + k + 1] += d * precision * w1;
@@ -857,37 +909,48 @@ impl Model {
             // m_g を通る分は、重み w_g を予測値への勾配に足して、下の逆向きの計算にまとめる
             let knots: f64 = adjoint[..n_knots].iter().sum();
             let others: f64 = adjoint[taus.clone()].iter().sum();
-            for g in 0..n_geos {
-                let w = tau_index(g).map_or(others - knots, |i| -adjoint[i]);
-                let add = w / (n_times as f64 * precision);
-                ws.residual[series(g)].iter_mut().for_each(|r| *r += add);
+            for b in 0..groups {
+                let add = lane(b, &|g| {
+                    tau_index(g).map_or(others - knots, |i| -adjoint[i])
+                        / (n_times as f64 * precision)
+                });
+                lanes::shift(&mut ws.residual[block(b)], &add);
             }
             for a in &mut adjoint[taus.clone()] {
                 *a -= knots / n_geos as f64;
             }
         }
-        for g in 0..n_geos {
-            let r = &ws.residual[series(g)];
-            let data = |i: usize| &self.data[(i * n_geos + g) * n_times..][..n_times];
-            for (j, c) in self.channels.iter().enumerate() {
-                let [h, a, e, s] = moments(j, g, r);
-                let beta = ws.beta[j * n_geos + g] * precision;
-                // 平均(対数正規なら係数の対数の平均)への勾配
-                let d = h * if normal { precision } else { beta };
-                ws.mean_adjoint[j] += d;
-                adjoint[c.alpha] += a * beta;
-                adjoint[c.ec] += e * beta;
-                adjoint[c.slope] += s * beta;
-                let z = c.z + g * c.stride;
-                adjoint[c.eta] += d * v[z];
-                adjoint[z] = d;
+        for b in 0..groups {
+            let r = &ws.residual[block(b)];
+            let geos = || (b * LANES..n_geos).take(LANES).enumerate();
+            for (j, (c, p)) in self.channels.iter().zip(&ws.params).enumerate() {
+                let at = block(b * n_channels + j);
+                let rf = c.rf.map_or(0..0, |k| block(b * n_rf + k));
+                let rows = [&ws.h[at.clone()], &ws.dh[at], &ws.dec[rf.clone()], &ws.dslope[rf]];
+                let m = moments(c, p, None, r, rows);
+                for (k, g) in geos() {
+                    let [h, a, e, s] = m.map(|m| m[k]);
+                    let beta = ws.beta[j * n_geos + g] * precision;
+                    // 平均(対数正規なら係数の対数の平均)への勾配
+                    let d = h * if normal { precision } else { beta };
+                    ws.mean_adjoint[j] += d;
+                    adjoint[c.alpha] += a * beta;
+                    adjoint[c.ec] += e * beta;
+                    adjoint[c.slope] += s * beta;
+                    let z = c.z + g * c.stride;
+                    adjoint[c.eta] += d * v[z];
+                    adjoint[z] = d;
+                }
             }
             for (i, l) in self.linear.iter().enumerate() {
-                let d = dot(r, data(i)) * precision;
-                let z = l.z + g * l.stride;
-                adjoint[l.effect] += d; // いったん平均への勾配をためる
-                adjoint[l.xi] += d * v[z];
-                adjoint[z] = d * v[l.xi];
+                let d = lanes::dot(r, &self.data[block(b * self.linear.len() + i)]);
+                for (k, g) in geos() {
+                    let d = d[k] * precision;
+                    let z = l.z + g * l.stride;
+                    adjoint[l.effect] += d; // いったん平均への勾配をためる
+                    adjoint[l.xi] += d * v[z];
+                    adjoint[z] = d * v[l.xi];
+                }
             }
         }
         logp -= cells as f64 * sigma.ln() + 0.5 * squares * precision;
@@ -1023,52 +1086,6 @@ fn subtract(r: &mut [f64], scale: f64, x: &[f64]) {
     r.iter_mut().zip(x).for_each(|(r, x)| *r -= scale * x);
 }
 
-// 足す順を変えないと SIMD にならないので、合計は LANES 本に分けて取る。
-
-/// (Σr, Σr²)
-fn sum_and_square(r: &[f64]) -> (f64, f64) {
-    let (mut s, mut q) = ([0.0; LANES], [0.0; LANES]);
-    let (blocks, rest) = r.as_chunks::<LANES>();
-    for r in blocks {
-        for k in 0..LANES {
-            s[k] += r[k];
-            q[k] += r[k] * r[k];
-        }
-    }
-    let tail = rest.iter().fold((0.0, 0.0), |(s, q), r| (s + r, q + r * r));
-    (s.iter().sum::<f64>() + tail.0, q.iter().sum::<f64>() + tail.1)
-}
-
 fn dot(w: &[f64], x: &[f64]) -> f64 {
-    let mut s = [0.0; LANES];
-    let ((w, wt), (x, xt)) = (w.as_chunks::<LANES>(), x.as_chunks::<LANES>());
-    for (w, x) in w.iter().zip(x) {
-        for k in 0..LANES {
-            s[k] += w[k] * x[k];
-        }
-    }
-    s.iter().sum::<f64>() + wt.iter().zip(xt).map(|(w, x)| w * x).sum::<f64>()
-}
-
-/// `[Σ w h, Σ w dh, Σ w h²]`
-fn dots(w: &[f64], h: &[f64], dh: &[f64]) -> [f64; 3] {
-    let (mut s0, mut s1, mut s2) = ([0.0; LANES], [0.0; LANES], [0.0; LANES]);
-    let (wb, wt) = w.as_chunks::<LANES>();
-    let (hb, ht) = h.as_chunks::<LANES>();
-    let (db, dt) = dh.as_chunks::<LANES>();
-    for ((w, h), d) in wb.iter().zip(hb).zip(db) {
-        for k in 0..LANES {
-            let wh = w[k] * h[k];
-            s0[k] += wh;
-            s1[k] += w[k] * d[k];
-            s2[k] += wh * h[k];
-        }
-    }
-    let mut sums = [s0, s1, s2].map(|s| s.iter().sum::<f64>());
-    for ((w, h), d) in wt.iter().zip(ht).zip(dt) {
-        sums[0] += w * h;
-        sums[1] += w * d;
-        sums[2] += w * h * h;
-    }
-    sums
+    w.iter().zip(x).map(|(w, x)| w * x).sum()
 }
