@@ -8,6 +8,7 @@
   <img src="https://img.shields.io/badge/Rust-1.101%2B-257de0?logo=rust&logoColor=white" alt="Rust 1.101 以上">
   <img src="https://img.shields.io/badge/Python-3.10%2B-257de0?logo=python&logoColor=white" alt="Python 3.10 以上">
   <a href="https://github.com/google/meridian"><img src="https://img.shields.io/badge/Meridian-2.3.0-257de0" alt="対応する Meridian は 2.3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-257de0" alt="ライセンス: PolyForm Noncommercial 1.0.0"></a>
 </p>
 
 <p align="center">
@@ -141,3 +142,9 @@ mmm.sample_posterior(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 | [`golden/`](golden/README.md) | 本家の環境、正解データの書き出し、ベンチマーク、検証用データ |
 | [`docs/`](docs/index.md) | Meridian の仕組み、設計、ロードマップ |
 | [`meridian-blood/`](meridian-blood/README.md) | 別の言語 Blood と速さを比べる実験。製品には入れない |
+
+## ライセンス
+
+ソースコードを公開していますが、**商用利用はできません**。[PolyForm Noncommercial License 1.0.0](LICENSE) のもとで、個人の研究、実験、学習や、教育機関、公的な研究機関などでの非商用の利用ができます。正確な条件は、ライセンスの本文が優先します。
+
+[`golden/data/geo_media.csv`](golden/data/geo_media.csv) は Google の Meridian に付属する模擬データをそのまま置いたもので、このファイルには [Apache License 2.0](golden/data/LICENSE) が適用されます。
