@@ -106,6 +106,33 @@ struct Channel {
     rf: Option<usize>,
 }
 
+impl Channel {
+    /// Σ w × (h、h の α、ec、傾きでの微分)。`dots` は Σ w × (h、dh、h²)。
+    ///
+    /// クロージャで書くと、2か所から呼ぶために別の関数になり、AVX2 用に作られない。
+    #[inline(always)]
+    fn moments(
+        &self,
+        p: &ChannelParams,
+        dots: Option<[Quad; 3]>,
+        w: &[Quad],
+        [h, dh, dec, dslope]: [&[Quad]; 4],
+    ) -> [Quad; 4] {
+        if self.rf.is_some() {
+            return [
+                lanes::dot(w, h),
+                lanes::dot(w, dh),
+                lanes::dot(w, dec),
+                lanes::dot(w, dslope),
+            ];
+        }
+        let [h, dh, hh] = dots.unwrap_or_else(|| lanes::dots(w, h, dh));
+        // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
+        let factor = if self.hill { -p.slope / p.ec } else { 0.0 };
+        [h, dh, from_fn(|k| factor * (h[k] - hh[k])), Quad::default()]
+    }
+}
+
 /// 統制変数か、広告以外の施策の1つ分。地域の係数は `平均 + ξ z` で、平均は `effect` か、そこから解く。
 struct Linear {
     effect: usize,
@@ -695,21 +722,6 @@ impl Model {
         let n_channels = self.channels.len();
         let n_rf = ws.dec.len() / (groups * n_times);
         let block = |b: usize| b * n_times..(b + 1) * n_times;
-        // Σ w × (h、h の α、ec、傾きでの微分)。`dots` は Σ w × (h、dh、h²)
-        let moments = |c: &Channel,
-                       p: &ChannelParams,
-                       dots: Option<[Quad; 3]>,
-                       w: &[Quad],
-                       [h, dh, dec, dslope]: [&[Quad]; 4]|
-         -> [Quad; 4] {
-            if c.rf.is_some() {
-                return [h, dh, dec, dslope].map(|x| lanes::dot(w, x));
-            }
-            let [h, dh, hh] = dots.unwrap_or_else(|| lanes::dots(w, h, dh));
-            // dh/dec = -傾き / ec × h(1 - h)。Hill がなければ ec によらない
-            let factor = if c.hill { -p.slope / p.ec } else { 0.0 };
-            [h, dh, from_fn(|k| factor * (h[k] - hh[k])), Quad::default()]
-        };
         for b in 0..groups {
             let w = &self.outcome[block(b)];
             let mut channels = self.channels.iter().zip(&ws.params).enumerate();
@@ -722,7 +734,7 @@ impl Model {
                     let sums =
                         media.respond(m, b, p, w, h, dh, [&mut *dec, dslope], &mut ws.scratch);
                     let sum = lanes::sum(h);
-                    let m = moments(c, p, sums, w, [h, dh, dec, dslope]);
+                    let m = c.moments(p, sums, w, [h, dh, dec, dslope]);
                     for (k, g) in (b * LANES..n_geos).take(LANES).enumerate() {
                         ws.sums[j * n_geos + g] = sum[k];
                         ws.moments[j * n_geos + g] = m.map(|m| m[k]);
@@ -927,7 +939,7 @@ impl Model {
                 let at = block(b * n_channels + j);
                 let rf = c.rf.map_or(0..0, |k| block(b * n_rf + k));
                 let rows = [&ws.h[at.clone()], &ws.dh[at], &ws.dec[rf.clone()], &ws.dslope[rf]];
-                let m = moments(c, p, None, r, rows);
+                let m = c.moments(p, None, r, rows);
                 for (k, g) in geos() {
                     let [h, a, e, s] = m.map(|m| m[k]);
                     let beta = ws.beta[j * n_geos + g] * precision;

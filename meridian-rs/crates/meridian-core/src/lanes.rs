@@ -230,7 +230,7 @@ fn decay_block<const N: usize>(
 
 /// 1 / (1 + e^-u)。誤差は数 ulp
 #[inline(always)]
-fn sigmoid(u: f64) -> f64 {
+pub(crate) fn sigmoid(u: f64) -> f64 {
     // 2^52 × 1.5。足すと、一番下の桁に整数が残る
     const ROUND: f64 = 6755399441055744.0;
     const LN_2_HIGH: f64 = f64::from_bits(0x3fe62e42fee00000);
@@ -386,6 +386,21 @@ fn dot_block<const N: usize>(s: &mut Quad, w: &[Quad; N], x: &[Quad; N]) {
         }
         s[k] += v;
     }
+}
+
+/// 1系列の Σ w h。CPU の命令は、ここで選ぶ
+pub(crate) fn weighted_sum(w: &[f64], h: &[f64]) -> f64 {
+    struct Sum<'a>(&'a [f64], &'a [f64]);
+    impl pulp::WithSimd for Sum<'_> {
+        type Output = f64;
+        #[inline(always)]
+        fn with_simd<S: pulp::Simd>(self, _: S) -> f64 {
+            let ((w, w1), (h, h1)) = (self.0.as_chunks(), self.1.as_chunks());
+            let rest = w1.iter().zip(h1).map(|(w, h)| w * h).sum::<f64>();
+            dot(w, h).iter().sum::<f64>() + rest
+        }
+    }
+    pulp::Arch::new().dispatch(Sum(w, h))
 }
 
 #[inline(always)]

@@ -11,6 +11,7 @@ use crate::{
     ChainDraws, ChannelParams, DataError, Media, Model, Posterior, Prepared, PreparedChannels,
     Rhat, Stats,
     funnel::Funnel,
+    lanes,
     stats::{rhat, summarize_columns},
     summarize,
 };
@@ -124,6 +125,16 @@ pub struct Accuracy {
     pub geo: Option<Fit>,
     /// 地域を合計して、時点を1つの観測とする
     pub national: Fit,
+}
+
+/// [`Analysis::overview`] の結果。
+#[derive(Debug, Clone)]
+pub struct Overview {
+    /// 時点ごと。[`Analysis::expected_vs_actual`] と同じ
+    pub series: ExpectedVsActual,
+    /// 期間の合計。[`Analysis::baseline_summary`] と同じ
+    pub baseline: BaselineSummary,
+    pub accuracy: Accuracy,
 }
 
 pub(crate) struct Sample {
@@ -318,9 +329,20 @@ impl<'a> Analysis<'a> {
         let d = self.data;
         let (n_geos, n_times) = (d.n_geos, d.n_times);
         let (block, n_scales, len) = (job.block(), job.scales.len(), job.len());
-        let mut weights = vec![self.weights(job.kpi)];
+        // 選ばない期間は 0。時間の合計を、1つの内積で求める
+        let chosen = |kpi: bool| {
+            let all = self.weights(kpi);
+            let mut out = vec![0.0; all.len()];
+            for g in job.geos {
+                for t in job.times {
+                    out[g * n_times + t] = all[g * n_times + t];
+                }
+            }
+            out
+        };
+        let mut weights = vec![chosen(job.kpi)];
         if job.also_kpi {
-            weights.push(self.weights(true));
+            weights.push(chosen(true));
         }
         // 倍率をチャネルごとに並べ直す
         let scales: Vec<Vec<f64>> =
@@ -346,14 +368,18 @@ impl<'a> Analysis<'a> {
                         let (inc, outcomes) = out.split_at_mut(job.n_blocks() * block);
                         let p = &s.posterior;
                         for &g in job.geos {
-                            // 1チャネルの、時間ごとの寄与 `value` を足す
-                            let mut add = |c: usize, scale: usize, value: &dyn Fn(usize) -> f64| {
+                            // 1チャネルの、時間ごとの寄与 `factor × h` を足す
+                            let mut add = |c: usize, scale: usize, factor: f64, h: &[f64]| {
                                 for (w, weights) in weights.iter().enumerate() {
                                     let at = (w * n_scales + scale) * block;
                                     let weights = &weights[g * n_times..][..n_times];
+                                    if !job.by_time {
+                                        inc[at + c] += factor * lanes::weighted_sum(weights, h);
+                                        continue;
+                                    }
                                     for (i, &t) in job.times.iter().enumerate() {
-                                        inc[at + slot(i) * job.n_channels + c] +=
-                                            value(t) * weights[t];
+                                        inc[at + i * job.n_channels + c] +=
+                                            factor * h[t] * weights[t];
                                     }
                                 }
                             };
@@ -389,7 +415,7 @@ impl<'a> Analysis<'a> {
                                 let beta = s.beta[j * n_geos + g];
                                 if j < job.n_channels {
                                     for (k, h) in h.chunks_exact(n_times).enumerate() {
-                                        add(j, k, &|t| beta * h[t]);
+                                        add(j, k, beta, h);
                                     }
                                 }
                                 let link = self.funnel.as_ref().and_then(|f| {
@@ -415,7 +441,7 @@ impl<'a> Analysis<'a> {
                                         rows.zip(via.chunks_exact_mut(n_times)).enumerate()
                                     {
                                         self.through_mediator(f, sample, g, h1, factor, via);
-                                        add(j, k, &|t| via[t]);
+                                        add(j, k, 1.0, via);
                                     }
                                 }
                                 if job.outcomes {
@@ -725,27 +751,31 @@ impl<'a> Analysis<'a> {
                         summarize(&mut samples, level)
                     };
                     let total = row == n;
-                    out.incremental.push(stats(&|v| value(v, 0)));
+                    let incremental = stats(&|v| value(v, 0));
+                    out.incremental.push(incremental);
+                    // 増分を `by` で割った値。正の数で割っても順は変わらないので、要約を割る
+                    let mut per = |by: f64| {
+                        if by > 0.0 && by.is_finite() {
+                            incremental.map(|v| v / by)
+                        } else {
+                            stats(&|v| value(v, 0) / by)
+                        }
+                    };
                     // 合成した結果の期待成果は持たないので、割合は出さない
                     if self.funnel.is_none() {
-                        out.pct_of_contribution
-                            .push(stats(&|v| value(v, 0) / mean_expected * 100.0));
+                        out.pct_of_contribution.push(per(mean_expected / 100.0));
                     }
                     if !ratios {
                         continue;
                     }
-                    out.effectiveness.push(if total {
-                        Stats::NAN
-                    } else {
-                        stats(&|v| value(v, 0) / impressions[at])
-                    });
+                    out.effectiveness.push(if total { Stats::NAN } else { per(impressions[at]) });
                     if !paid {
                         continue;
                     }
                     let spend = spend[at];
                     let more = spend * options.marginal_increase;
                     // 組の並びは (成果, KPI) × (そのまま, 増やした)
-                    out.roi.push(stats(&|v| value(v, 0) / spend));
+                    out.roi.push(per(spend));
                     out.cpik.push(stats(&|v| spend / value(v, 2)));
                     out.mroi.push(if total {
                         Stats::NAN
@@ -786,11 +816,9 @@ impl<'a> Analysis<'a> {
         let n = chosen.n_times;
         let mut out = BaselineSummary { outcome: Vec::new(), pct_of_contribution: Vec::new() };
         self.each_outcome(sel, &chosen, |_, expected, baseline| {
-            out.outcome.extend(summarize_columns(baseline, n, level));
-            let mean = column_means(expected, n);
-            let pct: Vec<f64> =
-                baseline.iter().enumerate().map(|(i, v)| v / mean[i % n] * 100.0).collect();
-            out.pct_of_contribution.extend(summarize_columns(&pct, n, level));
+            let part = baseline_of(expected, baseline, n, level);
+            out.outcome.extend(part.outcome);
+            out.pct_of_contribution.extend(part.pct_of_contribution);
         });
         Ok(out)
     }
@@ -815,6 +843,36 @@ impl<'a> Analysis<'a> {
         Ok(out)
     }
 
+    /// 当てはまりとベースラインを、サンプルを1回通すだけでまとめて求める。
+    /// `sel` の `by_geo` と `by_time` は使わない。
+    pub fn overview(&self, sel: &Selection, level: f64) -> Result<Overview, DataError> {
+        let cells = Selection { by_geo: true, by_time: true, ..*sel };
+        let chosen = self.choose(&cells)?;
+        let n = chosen.n_times;
+        let mut means = Vec::with_capacity(chosen.groups.len() * n);
+        // 地域の合計。`[サンプル][時間]`
+        let mut totals = [(); 2].map(|()| vec![0.0; self.samples.len() * n]);
+        self.each_outcome(&cells, &chosen, |_, expected, baseline| {
+            means.extend(column_means(expected, n));
+            for (total, values) in totals.iter_mut().zip([expected, baseline]) {
+                total.iter_mut().zip(values).for_each(|(t, v)| *t += v);
+            }
+        });
+        let accuracy = self.accuracy_of(&self.actual(&cells)?, &means, n);
+        let [expected, baseline] = totals;
+        let sums = |v: &[f64]| -> Vec<f64> { v.chunks_exact(n).map(|v| v.iter().sum()).collect() };
+        let actual = self.actual(&Selection { by_geo: false, ..cells })?;
+        Ok(Overview {
+            series: ExpectedVsActual {
+                expected: summarize_columns(&expected, n, level),
+                baseline: summarize_columns(&baseline, n, level),
+                actual,
+            },
+            baseline: baseline_of(&sums(&expected), &sums(&baseline), 1, level),
+            accuracy,
+        })
+    }
+
     /// 本家の `predictive_accuracy`。`sel` の `by_geo` と `by_time` は使わない。
     pub fn accuracy(&self, sel: &Selection) -> Result<Accuracy, DataError> {
         let sel = Selection { by_geo: true, by_time: true, ..*sel };
@@ -825,13 +883,18 @@ impl<'a> Analysis<'a> {
         self.each_outcome(&sel, &chosen, |_, draws, _| {
             expected.extend(column_means(draws, n_times));
         });
+        Ok(self.accuracy_of(&actual, &expected, n_times))
+    }
+
+    /// 実績と、期待成果の事後平均から求める。どちらも `[地域][時間]`
+    fn accuracy_of(&self, actual: &[f64], expected: &[f64], n_times: usize) -> Accuracy {
         let national = |v: &[f64]| -> Vec<f64> {
             (0..n_times).map(|t| v.iter().skip(t).step_by(n_times).sum()).collect()
         };
-        Ok(Accuracy {
-            geo: (self.data.n_geos > 1).then(|| fit(&actual, &expected)),
-            national: fit(&national(&actual), &national(&expected)),
-        })
+        Accuracy {
+            geo: (self.data.n_geos > 1).then(|| fit(actual, expected)),
+            national: fit(&national(actual), &national(expected)),
+        }
     }
 
     /// 発散の数。フルファネルの1段目の分は含まない
@@ -869,6 +932,17 @@ impl<'a> Analysis<'a> {
             gamma_gn: each(&|p| &p.gamma_gn),
         };
         Rhat { values, derived }
+    }
+}
+
+/// 期待成果とベースライン(`[サンプル][時間]`)から、ベースラインを要約する。
+fn baseline_of(expected: &[f64], baseline: &[f64], n_times: usize, level: f64) -> BaselineSummary {
+    let mean = column_means(expected, n_times);
+    let pct: Vec<f64> =
+        baseline.iter().enumerate().map(|(i, v)| v / mean[i % n_times] * 100.0).collect();
+    BaselineSummary {
+        outcome: summarize_columns(baseline, n_times, level),
+        pct_of_contribution: summarize_columns(&pct, n_times, level),
     }
 }
 

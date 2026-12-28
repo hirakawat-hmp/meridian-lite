@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use meridian_core::{Analysis, Selection, Stats, Summary, SummaryOptions};
+use meridian_core::{Analysis, Overview, Selection, Stats, Summary, SummaryOptions};
 use meridian_io::Dataset;
 
 use crate::{
@@ -50,12 +50,13 @@ pub fn results_report(
         mediator: analysis.funnel_stage().map(|f| f.0),
     };
     let paid = analysis.summary(&selection, &SummaryOptions::default())?;
+    let overview = analysis.overview(&selection, LEVEL)?;
     let (warning, note) = page::convergence(analysis);
     let body = [
         warning,
         note,
-        report.fit(data)?,
-        report.contribution(data, &paid)?,
+        report.fit(data, &overview),
+        report.contribution(data, &paid, &overview)?,
         report.roi(&paid),
         report.curves(&paid)?,
     ]
@@ -127,11 +128,9 @@ fn thinned(labels: &[String]) -> Vec<(f64, String)> {
 }
 
 impl Report<'_> {
-    fn fit(&self, data: &Dataset) -> Result<String, Error> {
+    fn fit(&self, data: &Dataset, overview: &Overview) -> String {
         let t = &self.terms;
-        let sel = Selection { by_time: true, ..self.selection };
-        let series = self.analysis.expected_vs_actual(&sel, LEVEL)?;
-        let accuracy = self.analysis.accuracy(&self.selection)?;
+        let Overview { series, accuracy, .. } = overview;
         let dates = self.dates(data);
         let n = dates.len();
         let all = (0..n).flat_map(|i| {
@@ -220,7 +219,7 @@ impl Report<'_> {
             &[keys, chart, values("推移", table("t-fit-series", &head.map(String::from), &rows))]
                 .concat(),
         ) + &figure("当てはまりの指標", "", &table("t-fit", &fit_head, &fits));
-        Ok(section(
+        section(
             "モデルの当てはまり",
             &lead,
             &[
@@ -233,7 +232,7 @@ impl Report<'_> {
                 CREDIBLE,
             ],
             &body,
-        ))
+        )
     }
 
     fn dates<'d>(&self, data: &'d Dataset) -> Vec<&'d String> {
@@ -250,12 +249,17 @@ impl Report<'_> {
         (0..self.names.len()).filter(|&c| Some(c) != self.mediator).collect()
     }
 
-    fn contribution(&self, data: &Dataset, paid: &Summary) -> Result<String, Error> {
+    fn contribution(
+        &self,
+        data: &Dataset,
+        paid: &Summary,
+        overview: &Overview,
+    ) -> Result<String, Error> {
         let t = &self.terms;
         let outcome = t.outcome();
         let options = SummaryOptions { non_paid: true, ..SummaryOptions::default() };
         let total = self.analysis.summary(&self.selection, &options)?;
-        let base = self.analysis.baseline_summary(&self.selection, LEVEL)?;
+        let base = &overview.baseline;
         let (base_value, base_pct) = (base.outcome[0], base.pct_of_contribution[0]);
         let listed = self.listed();
         // ベースラインと、チャネルの内訳
@@ -395,7 +399,7 @@ impl Report<'_> {
             .concat(),
         );
 
-        let (over_time, ranking) = self.over_time(data)?;
+        let (over_time, ranking) = self.over_time(data, &overview.series.baseline)?;
 
         let names: Vec<(&str, f64, Stats)> = listed
             .iter()
@@ -422,12 +426,11 @@ impl Report<'_> {
     }
 
     /// 時間ごとの貢献と、順位
-    fn over_time(&self, data: &Dataset) -> Result<(String, String), Error> {
+    fn over_time(&self, data: &Dataset, baseline: &[Stats]) -> Result<(String, String), Error> {
         let t = &self.terms;
         let sel = Selection { by_time: true, ..self.selection };
         let options = SummaryOptions { non_paid: true, ..SummaryOptions::default() };
         let series = self.analysis.summary(&sel, &options)?;
-        let baseline = self.analysis.expected_vs_actual(&sel, LEVEL)?.baseline;
         let dates = self.dates(data);
         let periods = periods(&dates);
         let width = series.shape[2];

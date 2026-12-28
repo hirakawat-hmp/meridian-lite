@@ -16,8 +16,8 @@ mod sample;
 mod stats;
 
 pub use analysis::{
-    Accuracy, Analysis, BaselineSummary, Draws, ExpectedVsActual, Fit, Selection, Summary,
-    SummaryOptions,
+    Accuracy, Analysis, BaselineSummary, Draws, ExpectedVsActual, Fit, Overview, Selection,
+    Summary, SummaryOptions,
 };
 pub use curves::{AdstockDecay, HillCurves, OptimalFrequency, ResponseCurves};
 pub use media::{ChannelParams, Media, MediaError};
