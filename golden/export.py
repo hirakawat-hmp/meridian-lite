@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import export_analysis
+import export_optimize
 import jax
 import numpy as np
 from common import ALL_TYPES, TYPE_CASES, build_model
@@ -110,6 +111,31 @@ CASES |= {
     "prep_custom": dict(n_geos=3, n_times=25, custom=True, **CUSTOM),
     "prep_custom_kpi": dict(n_geos=3, n_times=25, custom=True, revenue=False, **CUSTOM),
 }
+
+# フルファネルの2本。1段目は一部の広告 → 指名検索(organic0)、2段目はすべての広告と指名検索 → KPI
+
+
+def mediator_as_kpi(df):
+    return df.assign(conversions=df["organic0"].where(df["conversions"].notna()))
+
+
+def some_channels(data):
+    """1段目は、Channel0、Channel2、rf1 だけ。"""
+    changes = {
+        name: getattr(data, name).isel(media_channel=[0, 2]) for name in ("media", "media_spend")}
+    changes |= {
+        name: getattr(data, name).isel(rf_channel=[1])
+        for name in ("reach", "frequency", "rf_spend")}
+    return dataclasses.replace(data, **changes)
+
+
+for suffix, size in (("geo", dict(n_geos=4, n_times=40)), ("nat", dict(n_geos=1, n_times=60))):
+    CASES[f"funnel_first_{suffix}"] = size | dict(
+        add=("rf",), revenue=False, lead=3, max_lag=4, change=mediator_as_kpi, post=some_channels)
+    CASES[f"funnel_second_{suffix}"] = size | dict(
+        add=("rf", "organic", "non_media"), lead=3, saturation_spec={"organic0": "none"})
+# 全国の、広告だけのモデル(予算最適化の照合に使う)
+CASES["roi_nat"] = dict(prior_type="roi", n_geos=1, n_times=60)
 
 
 def all_zero(df):
@@ -292,8 +318,8 @@ def preprocessing(mmm, args):
     return out
 
 
-def main(case):
-    assert jax.config.jax_enable_x64, "f64 で動いていない"
+def setup_model(case):
+    """(引数、モデル、サンプラー、NUTS の準備、値を全部求める関数)"""
     args = dict(CASES[case])
     if args.pop("custom", False):
         args["prior"] = custom_priors()
@@ -302,6 +328,32 @@ def main(case):
     sampler = posterior_sampler.PosteriorMCMCSampler(model_context=ctx)
     joint = sampler._get_joint_dist_sampling()
     setup = backend._flat_nuts_setup(joint, 1, current_state=None, seed=jax.random.PRNGKey(0))
+    full = sampler._get_joint_dist_unpinned()
+
+    def reconstruct(one):
+        values = {**one, "y": ctx.kpi_scaled}
+        return full.sample(value=full._model_unflatten(
+            [values.get(n) for n in full._flat_resolve_names()]), seed=jax.random.PRNGKey(0))._asdict()
+
+    return args, mmm, sampler, setup, reconstruct
+
+
+def fixed_draws(setup, reconstruct):
+    """分析の照合に使う固定点。(全部の値、1列に並べた値、並びの名前)"""
+    dim = setup.initial_state.shape[-1]
+    x = np.random.default_rng(2).normal(0, 0.5, (export_analysis.CHAINS * export_analysis.DRAWS, dim))
+    latents = setup.bijector.forward(x)._asdict()
+    derived = [reconstruct({k: v[i] for k, v in latents.items()}) for i in range(len(x))]
+    everything = {k: np.stack([d[k] for d in derived]) for k in derived[0]}
+    everything |= {k: np.asarray(v) for k, v in latents.items()}
+    values = np.concatenate([np.asarray(v).reshape(len(x), -1) for v in latents.values()], axis=1)
+    return everything, values, list(latents)
+
+
+def main(case):
+    assert jax.config.jax_enable_x64, "f64 で動いていない"
+    args, mmm, sampler, setup, reconstruct = setup_model(case)
+    ctx = mmm.model_context
     dim = setup.initial_state.shape[-1]
 
     def logp(x):
@@ -326,13 +378,6 @@ def main(case):
     fd_error = np.abs(numeric - exact) / np.maximum(1, np.abs(exact))
 
     latents = setup.bijector.forward(x)._asdict()
-    full = sampler._get_joint_dist_unpinned()
-
-    def reconstruct(one):
-        values = {**one, "y": ctx.kpi_scaled}
-        return full.sample(value=full._model_unflatten(
-            [values.get(n) for n in full._flat_resolve_names()]), seed=jax.random.PRNGKey(0))._asdict()
-
     derived = [reconstruct({k: v[i] for k, v in latents.items()}) for i in range(len(x))]
 
     out = {
@@ -375,14 +420,14 @@ def main(case):
 
     # 分析の照合。裾の点は係数があふれるので、中心に近い別の固定点を使う
     if case != "large":
-        x = np.random.default_rng(2).normal(0, 0.5, (export_analysis.CHAINS * export_analysis.DRAWS, dim))
-        latents = setup.bijector.forward(x)._asdict()
-        derived = [reconstruct({k: v[i] for k, v in latents.items()}) for i in range(len(x))]
-        everything = {k: np.stack([d[k] for d in derived]) for k in derived[0]}
-        everything |= {k: np.asarray(v) for k, v in latents.items()}
-        values = np.concatenate(
-            [np.asarray(v).reshape(len(x), -1) for v in latents.values()], axis=1)
-        export_analysis.write(case, mmm, everything, values, list(latents))
+        everything, values, names = fixed_draws(setup, reconstruct)
+        export_analysis.write(case, mmm, everything, values, names)
+        if case in export_optimize.CASES:
+            export_optimize.write(case, mmm)
+        if case.startswith("funnel_second_"):
+            _, first, _, setup1, reconstruct1 = setup_model(case.replace("second", "first"))
+            export_analysis.attach(first, fixed_draws(setup1, reconstruct1)[0])
+            export_optimize.write_funnel(case.replace("_second", ""), first, mmm)
 
 
 def all_cases():

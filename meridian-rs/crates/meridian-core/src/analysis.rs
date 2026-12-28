@@ -10,6 +10,7 @@ use std::thread;
 use crate::{
     ChainDraws, ChannelParams, DataError, Media, Model, Posterior, Prepared, PreparedChannels,
     Rhat, Stats,
+    funnel::Funnel,
     stats::{rhat, summarize_columns},
     summarize,
 };
@@ -142,6 +143,8 @@ pub struct Analysis<'a> {
     channels: Vec<(usize, usize)>,
     /// 有料の RF のインプレッション。フリークエンシーを替える計算に使う
     pub(crate) rf_impressions: Option<Media>,
+    /// フルファネルの1段目
+    pub(crate) funnel: Option<Funnel<'a>>,
 }
 
 /// 地域のまとまりについて、サンプルごとに畳み込む内容。
@@ -234,13 +237,26 @@ impl<'a> Analysis<'a> {
                 })
                 .collect::<Vec<_>>()
         });
-        Ok(Self { data, model, chains, samples, channels, rf_impressions })
+        Ok(Self { data, model, chains, samples, channels, rf_impressions, funnel: None })
     }
 
     /// 広告以外の施策を含む、すべてのチャネルの数
     pub fn n_channels(&self) -> usize {
         let non_media = self.data.non_media.as_ref().map_or(0, |n| n.effect.len());
         self.channels.len() + non_media
+    }
+
+    pub(crate) fn n_chains(&self) -> usize {
+        self.chains.len()
+    }
+
+    /// RF でない有料の広告の変換前の値。あれば、種類の先頭
+    pub(crate) fn media(&self) -> &Media {
+        &self.model.media()[0]
+    }
+
+    pub(crate) fn n_media(&self) -> usize {
+        self.data.media.as_ref().map_or(0, |c| c.hill.len())
     }
 
     /// 広告のチャネルの数(広告以外の施策を除く)。[`Self::incremental`] の倍率の長さ
@@ -286,7 +302,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// 係数1、標準化した KPI 1 あたりの、元の単位の量。`[地域][時間]`
-    fn weights(&self, kpi: bool) -> Vec<f64> {
+    pub(crate) fn weights(&self, kpi: bool) -> Vec<f64> {
         let d = self.data;
         (0..d.n_geos * d.n_times)
             .map(|i| {
@@ -312,14 +328,21 @@ impl<'a> Analysis<'a> {
         let slot = |i: usize| if job.by_time { i } else { 0 };
         let mut out = vec![0.0; len * self.samples.len()];
         let chunk = self.samples.len().div_ceil(threads());
+        let frequency1 = self.first_frequency(job.frequency);
         thread::scope(|scope| {
-            for (samples, out) in self.samples.chunks(chunk).zip(out.chunks_mut(len * chunk)) {
-                let (weights, scales) = (&weights, &scales);
+            let chunks = self.samples.chunks(chunk).zip(out.chunks_mut(len * chunk));
+            for (c, (samples, out)) in chunks.enumerate() {
+                let (weights, scales, frequency1) = (&weights, &scales, frequency1.as_deref());
                 scope.spawn(move || {
                     let (mut buf, mut sums) = (Vec::new(), Vec::new());
                     let mut h = vec![0.0; n_scales * n_times];
                     let (mut full, mut base) = (vec![0.0; n_times], vec![0.0; n_times]);
-                    for (s, out) in samples.iter().zip(out.chunks_exact_mut(len)) {
+                    // フルファネルの1段目の寄与と、指名検索を通した値
+                    let n_first = if self.funnel.is_some() { h.len() } else { 0 };
+                    let (mut h1, mut via) = (vec![0.0; n_first], vec![0.0; n_first]);
+                    let rows = samples.iter().zip(out.chunks_exact_mut(len)).enumerate();
+                    for (i, (s, out)) in rows {
+                        let sample = c * chunk + i;
                         let (inc, outcomes) = out.split_at_mut(job.n_blocks() * block);
                         let p = &s.posterior;
                         for &g in job.geos {
@@ -367,6 +390,32 @@ impl<'a> Analysis<'a> {
                                 if j < job.n_channels {
                                     for (k, h) in h.chunks_exact(n_times).enumerate() {
                                         add(j, k, &|t| beta * h[t]);
+                                    }
+                                }
+                                let link = self.funnel.as_ref().and_then(|f| {
+                                    let i = f.links.get(j).copied().flatten()?;
+                                    (j < job.n_channels).then_some((f, i))
+                                });
+                                if let Some((f, i)) = link {
+                                    let first = f.first;
+                                    let s1 = &first.samples[sample];
+                                    first.transform(
+                                        i,
+                                        g,
+                                        &s1.params[i],
+                                        &scales[j],
+                                        job.by_reach,
+                                        frequency1,
+                                        &mut buf,
+                                        &mut h1,
+                                    );
+                                    let factor = first.beta(s1, i, g);
+                                    let rows = h1.chunks_exact(n_times);
+                                    for (k, (h1, via)) in
+                                        rows.zip(via.chunks_exact_mut(n_times)).enumerate()
+                                    {
+                                        self.through_mediator(f, sample, g, h1, factor, via);
+                                        add(j, k, &|t| via[t]);
                                     }
                                 }
                                 if job.outcomes {
@@ -429,7 +478,7 @@ impl<'a> Analysis<'a> {
 
     /// 1地域1チャネルの変換後の値を `out[倍率][時間]` に書く。
     #[allow(clippy::too_many_arguments)]
-    fn transform(
+    pub(crate) fn transform(
         &self,
         j: usize,
         g: usize,
@@ -677,7 +726,11 @@ impl<'a> Analysis<'a> {
                     };
                     let total = row == n;
                     out.incremental.push(stats(&|v| value(v, 0)));
-                    out.pct_of_contribution.push(stats(&|v| value(v, 0) / mean_expected * 100.0));
+                    // 合成した結果の期待成果は持たないので、割合は出さない
+                    if self.funnel.is_none() {
+                        out.pct_of_contribution
+                            .push(stats(&|v| value(v, 0) / mean_expected * 100.0));
+                    }
                     if !ratios {
                         continue;
                     }
@@ -864,7 +917,7 @@ fn fit(actual: &[f64], expected: &[f64]) -> Fit {
     }
 }
 
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     thread::available_parallelism().map_or(1, usize::from)
 }
 

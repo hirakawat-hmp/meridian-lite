@@ -165,6 +165,12 @@ impl Media {
         self.window - 1 + self.n_times
     }
 
+    /// Adstock だけをかけた、1地域1チャネル分の `out[時間]`。RF では使わない。
+    pub(crate) fn adstock(&self, i: usize, alpha: f64, out: &mut [f64]) {
+        let x = &self.padded[i * self.row()..][..self.row()];
+        Decay::new(self.window, alpha).run(x, out, None);
+    }
+
     /// 地域、KPI の期間、チャネルの数。
     pub fn dims(&self) -> [usize; 3] {
         [self.n_geos, self.n_times, self.n_channels]
@@ -322,6 +328,14 @@ impl Media {
 }
 
 pub(crate) const LANES: usize = 8;
+
+/// 系列 `x` の前には広告がないとして、Adstock をかける。
+pub(crate) fn adstock(max_lag: usize, alpha: f64, x: &[f64], out: &mut [f64]) {
+    let window = max_lag.saturating_add(1).min(x.len());
+    let mut padded = vec![0.0; window - 1 + x.len()];
+    padded[window - 1..].copy_from_slice(x);
+    Decay::new(window, alpha).run(&padded, out, None);
+}
 
 /// 1地域1チャネル分の Adstock。
 struct Decay {

@@ -49,12 +49,9 @@ def table(df, channels, index):
     ], axis=1)
 
 
-def write(case, mmm, latents, values, names):
-    """latents は、名前 -> [サンプル][形] の値(固定値と、ほかから決まる値を含む)。
-    values は、そのうち names の順の値を1列に並べたもの。
-    """
-    warnings.filterwarnings("ignore")
-    ctx, data = mmm.model_context, mmm.input_data
+def attach(mmm, latents):
+    """固定のサンプルを、モデルの事後分布にする。"""
+    ctx = mmm.model_context
     shape = lambda v: np.asarray(v).reshape(CHAINS, DRAWS, *np.asarray(v).shape[1:])
     posterior = {
         k: shape(v) for k, v in latents.items()
@@ -66,6 +63,15 @@ def write(case, mmm, latents, values, names):
         az.convert_to_inference_data(posterior, coords=coords, dims=dims, group=group)
         for group in ("posterior", "prior")
     ]))
+
+
+def write(case, mmm, latents, values, names):
+    """latents は、名前 -> [サンプル][形] の値(固定値と、ほかから決まる値を含む)。
+    values は、そのうち names の順の値を1列に並べたもの。
+    """
+    warnings.filterwarnings("ignore")
+    ctx, data = mmm.model_context, mmm.input_data
+    attach(mmm, latents)
     an = analyzer_lib.Analyzer(model_context=ctx, inference_data=mmm.inference_data)
     geo_names, time_names = list(data.geo.values), list(data.time.values)
     channels = list(data.get_all_channels())

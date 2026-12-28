@@ -5,8 +5,10 @@
 
 mod analysis;
 mod curves;
+mod funnel;
 mod media;
 mod model;
+mod optimize;
 mod prepare;
 mod prior;
 mod sample;
@@ -19,6 +21,7 @@ pub use analysis::{
 pub use curves::{AdstockDecay, HillCurves, OptimalFrequency, ResponseCurves};
 pub use media::{ChannelParams, Media, MediaError};
 pub use model::{Inputs, Model, ModelError, NonMedia, Posterior, Priors, Treatment, Workspace};
+pub use optimize::{Allocation, Grid, Optimization, OptimizeOptions, Scenario};
 pub use prepare::{
     Baseline, ChannelSpec, Channels, Data, DataError, Knots, NonMediaSpec, Prepared,
     PreparedChannels, PreparedNonMedia, Spec, Standardized,

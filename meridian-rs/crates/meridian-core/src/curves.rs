@@ -1,7 +1,8 @@
 //! 反応曲線、Adstock と Hill の曲線、RF の最適なフリークエンシー。
 
 use crate::{
-    Analysis, DataError, Selection, Stats, analysis::Job, stats::summarize_columns, summarize,
+    Analysis, ChannelParams, DataError, Selection, Stats, analysis::Job, stats::summarize_columns,
+    summarize,
 };
 
 /// 本家の `response_curves`。有料のチャネルを、選んだ地域と期間の合計で見る。
@@ -138,19 +139,29 @@ impl Analysis<'_> {
         sel: &Selection,
         level: f64,
     ) -> Result<OptimalFrequency, DataError> {
+        self.frequency_search(sel, level, None)
+    }
+
+    /// 調べる上限を指定できる版。`None` ならデータの最大。
+    pub(crate) fn frequency_search(
+        &self,
+        sel: &Selection,
+        level: f64,
+        max_frequency: Option<f64>,
+    ) -> Result<OptimalFrequency, DataError> {
         let (Some(rf), Some(impressions)) = (&self.data.rf, &self.rf_impressions) else {
             return Err(DataError("リーチとフリークエンシーの広告がありません".into()));
         };
         let sel = Selection { by_geo: false, by_time: false, frequency: None, ..*sel };
         let chosen = self.choose(&sel)?;
-        let max = rf.frequency.iter().copied().fold(0.0, f64::max);
+        let max = max_frequency.unwrap_or_else(|| rf.frequency.iter().copied().fold(0.0, f64::max));
         // NumPy の arange と同じ値にする
         let step = 1.1 - 1.0;
         let grid: Vec<f64> = (0..((max - 1.0) / 0.1).ceil().max(0.0) as usize)
             .map(|i| 1.0 + i as f64 * step)
             .collect();
         if grid.is_empty() {
-            return Err(DataError("フリークエンシーがすべて 1 以下です".into()));
+            return Err(DataError("調べるフリークエンシーの上限が 1 以下です".into()));
         }
 
         // サンプルごとの、インプレッションの Adstock の増分。フリークエンシーによる分は後で掛ける
@@ -184,15 +195,47 @@ impl Analysis<'_> {
             }
         }
 
+        // フルファネルでは、指名検索を通る分。Hill は1段目のもの
+        let mut via = vec![0.0; unit.len()];
+        if let Some(f) = &self.funnel {
+            let r = self.weights(sel.kpi);
+            let mut y = vec![0.0; n_times];
+            for (s, via) in via.chunks_exact_mut(n).enumerate() {
+                for (m, via) in via.iter_mut().enumerate() {
+                    let Some(i) = f.links[first + m] else { continue };
+                    let (one, s1) = (f.first, &f.first.samples[s]);
+                    let impressions = one.rf_impressions.as_ref().expect("1段目の RF");
+                    let channel = i - one.n_media();
+                    for &g in &chosen.groups[0] {
+                        let at = channel * self.data.n_geos + g;
+                        impressions.transform(at, &s1.params[i], &[1.0], true, &mut buf, &mut h);
+                        self.through_mediator(f, s, g, &h, one.beta(s1, i, g), &mut y);
+                        *via +=
+                            chosen.times.iter().map(|&t| y[t] * r[g * n_times + t]).sum::<f64>();
+                    }
+                }
+            }
+        }
+
+        let factor = |p: &ChannelParams, hill: bool, f: f64| {
+            if hill { 1.0 / (1.0 + (p.ec / f).powf(p.slope)) / f } else { 1.0 }
+        };
         let mut samples = vec![0.0; self.samples.len()];
         let mut roi = Vec::with_capacity(grid.len() * n);
         for &f in &grid {
             for m in 0..n {
-                for ((out, s), unit) in samples.iter_mut().zip(&self.samples).zip(unit.chunks(n)) {
-                    let p = &s.params[first + m];
-                    let factor =
-                        if rf.hill[m] { 1.0 / (1.0 + (p.ec / f).powf(p.slope)) / f } else { 1.0 };
-                    *out = unit[m] * factor / spend[first + m];
+                for (i, out) in samples.iter_mut().enumerate() {
+                    let p = &self.samples[i].params[first + m];
+                    let mut value = unit[i * n + m] * factor(p, rf.hill[m], f);
+                    if let Some(funnel) = &self.funnel
+                        && let Some(j) = funnel.links[first + m]
+                    {
+                        let p = &funnel.first.samples[i].params[j];
+                        let (_, channels, k) = funnel.first.paid_channel(j);
+                        let hill = channels.hill[k];
+                        value += via[i * n + m] * factor(p, hill, f);
+                    }
+                    *out = value / spend[first + m];
                 }
                 roi.push(summarize(&mut samples, level));
             }
