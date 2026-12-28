@@ -1,6 +1,6 @@
 [package]
 name = "meridian-core"
-version = "0.0.0"
+version = "0.1.0"
 description = "Meridian のモデルの計算。Python のことは知らない"
 edition.workspace = true
 rust-version.workspace = true

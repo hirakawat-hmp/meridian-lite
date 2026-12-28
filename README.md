@@ -24,7 +24,7 @@ Google の MMM(マーケティング・ミックス・モデリング)ライブ�
 Google の公式プロジェクトではありません。以下では、Google の Meridian を「本家」と呼びます。
 
 > [!NOTE]
-> 開発中で、配布用のファイルはまだありません。今はソースからビルドして使います。
+> 開発中です。1.0 までは、版が上がると使い方が変わることがあります。
 
 <table>
   <tr>
@@ -72,20 +72,24 @@ Google の公式プロジェクトではありません。以下では、Google 
 
 ## 使ってみる
 
-[Rust](https://rustup.rs/) 1.101 以上が要ります。
+ビルド済みのファイルを[リリース](https://github.com/hirakawat-hmp/meridian-lite/releases/latest)に置いています。Rust は要りません。
 
-```sh
-git clone https://github.com/hirakawat-hmp/meridian-lite.git
-cd meridian-lite
-```
+| | コマンド | Python 用の wheel |
+|---|---|---|
+| Linux(Intel、AMD。glibc 2.28 以降) | `meridian-lite-linux-x86_64.tar.gz` | `…manylinux_2_28_x86_64.whl` |
+| Mac(Apple Silicon) | `meridian-lite-macos-arm64.tar.gz` | `…macosx_11_0_arm64.whl` |
+| Windows(Intel、AMD) | `meridian-lite-windows-x86_64.zip` | `…win_amd64.whl` |
 
 ### Rust だけで、CSV からレポートまで
 
-Python も本家も要りません。まずビルドします。できるファイルは `target/release/meridian-lite` の1つです(Windows では `meridian-lite.exe`)。以下では、これを PATH の通った場所に置いたものとします。
+Python も本家も要りません。展開してできる `meridian-lite`(Windows では `meridian-lite.exe`)を、PATH の通った場所に置きます。Mac と Linux では、次のようにも取れます(Linux では `macos-arm64` を `linux-x86_64` に替えます)。
 
 ```sh
-cargo build --release -p meridian-cli
+curl -fL https://github.com/hirakawat-hmp/meridian-lite/releases/latest/download/meridian-lite-macos-arm64.tar.gz | tar -xz
+./meridian-lite-macos-arm64/meridian-lite help
 ```
+
+署名は付けていないので、ブラウザで取ると、Mac と Windows では最初に開くときに警告が出ます。
 
 使うのは4つのコマンドです。
 
@@ -102,15 +106,14 @@ meridian-lite optimize my.model plan.html               # 予算の配分案
 - 期間は `--from 2024-01-01 --to 2024-12-31`、予算は `--budget 100000000`、目標は `--target-roi 2` のように変えられます。一覧は `meridian-lite help` で見られます。
 - 前からあるファイルは上書きしません。データは外に送りません。
 
-手元に CSV がなければ、付属の模擬データ `golden/data/geo_media.csv` で試せます。
+手元に CSV がなければ、付属の模擬データ [`golden/data/geo_media.csv`](golden/data/geo_media.csv) で試せます。
 
 ### Python だけで、CSV からレポートまで
 
-本家は要りません。ほかに入るパッケージもありません。[uv](https://docs.astral.sh/uv/) でビルドして入れます。
+本家は要りません。ほかに入るパッケージもありません。Python 3.10 以上に、自分の OS の wheel を入れます。
 
 ```sh
-uvx maturin build --release -m meridian-rs/crates/meridian-py/Cargo.toml -o target/wheels
-uv pip install target/wheels/meridian_lite-*.whl
+pip install meridian_lite-0.1.0-<自分の OS>.whl
 ```
 
 ```python
@@ -149,6 +152,17 @@ mmm.sample_posterior(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 - 対応していない設定は、理由を警告に出して本家で計算します。`install(fallback="error")` なら、エラーにします。
 - 速くなるのは推定だけです。本家を読み込むので、大きさとメモリは減りません。
 - 同じ `seed` でも、サンプルは本家と一致しません。ほかの違いは [meridian-rs/README.md](meridian-rs/README.md) にあります。
+
+### 自分でビルドする
+
+[Rust](https://rustup.rs/) 1.101 以上が要ります。wheel には [uv](https://docs.astral.sh/uv/) も使います。
+
+```sh
+git clone https://github.com/hirakawat-hmp/meridian-lite.git
+cd meridian-lite
+cargo build --release -p meridian-cli   # target/release/meridian-lite ができる
+uvx maturin build --release -m meridian-rs/crates/meridian-py/Cargo.toml -o target/wheels
+```
 
 ## できること
 

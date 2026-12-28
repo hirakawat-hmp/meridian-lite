@@ -1,6 +1,6 @@
 [package]
 name = "meridian-cli"
-version = "0.0.0"
+version = "0.1.0"
 description = "CSV から推定、分析、予算最適化、レポートまでを動かすコマンド"
 edition.workspace = true
 rust-version.workspace = true
