@@ -1,4 +1,4 @@
-# 検証用の CSV(小・中・大・全国)を作り、リリースに置く。リリースのファイルに保持期限はない。手動でだけ動く
+# 検証用の CSV(小・中・大・全国・フルファネル)を作り、リリースに置く。リリースのファイルに保持期限はない。手動でだけ動く
 name: datasets
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       version:
         description: データの版(v1、v2 など)。中身を変えたら上げる。同じ版があれば失敗する
         required: true
-        default: v1
+        default: v2
 permissions:
   contents: write
 jobs:
@@ -24,7 +24,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --frozen
         working-directory: golden
-      - run: uv run --no-sync python export_datasets.py
+      - run: uv run --no-sync python export_datasets.py && uv run --no-sync python export_funnel.py
         working-directory: golden
       # 製品のリリース(v0.1.0 など)と混ざらないよう、タグに dataset- を付け、Latest にしない
       - name: リリースに置く
@@ -33,7 +33,7 @@ jobs:
           cat > notes.md <<EOF
           検証とベンチマーク用の CSV。製品のリリースではない。大きさ、列、使い方は [golden/README.md]($url/README.md#検証用データ)。
 
-          [Meridian](https://github.com/google/meridian) 付属の模擬データ([Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0))を [export_datasets.py]($url/export_datasets.py) で変更し、合成した列と地域を足したもの。実データは含まない。
+          [Meridian](https://github.com/google/meridian) 付属の模擬データ([Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0))を [export_datasets.py]($url/export_datasets.py) で変更し、合成した列と地域を足したもの。\`funnel*\` は [export_funnel.py]($url/export_funnel.py) がすべて乱数で作る。実データは含まない。
           EOF
           gh release create "dataset-$VERSION" golden/out/datasets/*.csv \
             --target "$GITHUB_SHA" --latest=false --title "検証用データ $VERSION" --notes-file notes.md

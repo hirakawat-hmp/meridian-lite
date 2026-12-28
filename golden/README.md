@@ -10,6 +10,7 @@ uv run python export.py all_geo    # 1つだけ。roi、coef、*_small、large �
 uv run python export_media.py      # out/media.npz。Adstock と Hill の端の条件
 uv run python export_csv.py        # out/all_geo.csv と all_nat.csv。CSV の読み込みの照合に使う
 uv run python export_datasets.py   # out/datasets/ に 検証用の CSV。下の「検証用データ」
+uv run python export_funnel.py     # out/datasets/ に、効果の正解が分かるフルファネルの CSV
 uv run python check_golden.py      # 正解データを NumPy だけで検算(全部の書き出し後)
 uv run python truth.py             # 勾配が桁落ちする成分を、60桁の十進数で計算し直す
 uv run python profile_stock.py     # 本家の勾配の時間と回数。large を付けると、大きいモデルの時間
@@ -44,8 +45,9 @@ uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_ty
 | `medium.csv` | 20 × 156 | 普段の比較 |
 | `large.csv` | 40 × 156 | 重い条件での速さとメモリの比較 |
 | `national.csv` | 地域なし × 156 | 地域のデータがない場合。`medium.csv` の全地域をまとめたもの |
+| `funnel.csv`、`funnel_national.csv` | 20 × 156、地域なし × 156 | 効果の正解が分かる[フルファネルのデータ](#フルファネルのデータ)(v2 から) |
 
-列は次のとおり。`national.csv` には `geo` と `population` がない。
+`funnel*` を除く列は次のとおり。`national.csv` には `geo` と `population` がない。
 
 | 種類 | 列 |
 |---|---|
@@ -62,10 +64,50 @@ uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_ty
 - `gqv` は件数なので、人口で割る指定をする(本家は `control_population_scaling_id`、Rust は `population_scaled_controls`)。[公式の説明](https://developers.google.com/meridian/docs/advanced-modeling/paid-search-modeling)に沿う。
 - `national.csv` はデータ点が少なく、推定の幅が広い。地域別より精度が落ちる前提で見る。
 - KPI が売上でなく、単価も分からない場合を試すときは、`revenue_per_conversion` を指定せずに読む。
-- リーチ、オーガニック、広告以外の施策は、KPI に影響しない合成の列。付属の広告の本当の ROI も分からない。推定が正解に近いかは測れない。
+- リーチ、オーガニック、広告以外の施策は、KPI に影響しない合成の列。付属の広告の本当の ROI も分からない。推定が正解に近いかは、`funnel*` で見る。
 - 作るときは、Actions の `datasets` を手動で動かし、版を入れる。同じ版は上書きできない。中身を変えたら版を上げる。
 - 使うときは、版を指定して取る。ワークフローでは `GH_TOKEN: ${{ github.token }}` が要る。
 
 ```sh
 gh release download dataset-v1 --repo hirakawat-hmp/meridian-lite --pattern medium.csv
 ```
+
+### フルファネルのデータ
+
+`export_funnel.py` が、すべて乱数で作る。付属の模擬データは使わない。`funnel_national.csv` は `funnel.csv` の全地域の合計。
+
+```mermaid
+flowchart LR
+  TV & Video --> brand_search --> conversions
+  TV & Video & Display & GenericSearch --> conversions
+  brand_search --> BrandSearch
+  gqv --> GenericSearch & brand_search & conversions
+```
+
+| 列 | 中身 | KPI に占める割合(直接 + 間接) | 本当の ROI |
+|---|---|--:|--:|
+| `TV_*` | テレビ | 5% + 5% | 1.2 |
+| `Video_*` | デジタル動画 | 4% + 4% | 1.8 |
+| `Display_*` | ディスプレイ | 5% | 1.0 |
+| `GenericSearch_*` | 一般ワードの検索広告 | 7% | 2.5 |
+| `BrandSearch_*` | 指名ワードの検索広告。指名検索に応じて費用が増えるだけ | 0% | 0 |
+| `brand_search` | 指名検索の量。1段目の KPI で、2段目では Hill を外したオーガニック | | |
+| `gqv` | 一般の検索クエリ量。統制変数 | | |
+
+- 残りの約 70% がベースライン。広告がなくても起きる指名検索から来る分も含む。
+- 正解は `funnel_truth.csv` と `funnel_national_truth.csv`。地域と週ごとの、`<広告>_direct`、`<広告>_indirect`、`baseline`(どれも KPI の件数)。この合計に誤差を足したものが `conversions`。
+
+Rust で推定した ROI の中央値(2026-12-28、4 CPU の Linux、`funnel.csv`、4チェーン、調整 1000・バーンイン 500・保存 1000、seed 1。seed 2 との差は 0.03 以下):
+
+| 広告 | 正解 | 1段 | 1段で、指名検索を統制変数に入れる | 2段を合成 |
+|---|--:|--:|--:|--:|
+| TV | 1.2 | 1.09 | 0.60 | 1.11 |
+| Video | 1.8 | 2.10 | 1.22 | 1.97 |
+| Display | 1.0 | 0.75 | 0.77 | 0.74 |
+| GenericSearch | 2.5 | 2.24 | 2.31 | 2.20 |
+| BrandSearch | 0 | 1.46 | 0.58 | 0.66 |
+
+- 1段でも、テレビと動画の合計の効果はほぼ合う。間違うのは、指名ワードの検索広告を過大に見ることと、指名検索を統制変数に入れたときに間接の効果が消えること。
+- ROI の事前分布は 0 より大きいので、`BrandSearch` は 0 にはならない。
+- 全国では、指名ワードの検索広告の過大評価(2.6)が、2段でもほとんど直らない(2.3)。
+- 本家での推定はしていない。
