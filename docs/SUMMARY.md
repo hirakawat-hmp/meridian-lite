@@ -15,6 +15,7 @@
 
 - [設計](design.md)
 - [ロードマップ](roadmap.md)
+- [Python から使う形](python.md)
 
 # 調査メモ
 
