@@ -36,6 +36,21 @@ uv run --no-sync python check_install.py basic    # 1つだけ(basic、priors_ty
 
 `data/geo_media.csv` は Meridian に付属する模擬データ([Apache-2.0](LICENSE-geo_media.txt)、https://github.com/google/meridian)。リーチとフリークエンシー、オーガニック、広告以外の施策は付属しないので、`common.py` の `synthesize` が、乱数の種を固定してこのデータから作る。`out/` は git に入れず、上のコマンドで作り直す。
 
+## 正解データの使い回し
+
+`out/` を固めた `golden.tar.gz` を、`golden-<中身の番号>` というタグのリリースに置く。番号は `tag.sh` が、作るファイル(`export.py`、`common.py`、`uv.lock` など)から決める。どれかを変えると番号も変わるので、古い正解データで照合することはない。
+
+```sh
+# リポジトリの一番上で実行する。本家の環境は要らない
+curl -fL "https://github.com/hirakawat-hmp/meridian-lite/releases/download/$(golden/tag.sh)/golden.tar.gz" | tar -xz -C golden
+```
+
+作り直すのは、本家の版を上げたときや、照合するケースを足したときだけ。
+
+1. 変更をコミットし、ブランチを push する。この時点の `test` は、正解データがないので失敗する。
+2. Actions の `golden` を、そのブランチを選んで動かす。20 分ほどで、新しいリリースができる。
+3. 失敗した `test` を再実行する。
+
 ## 検証用データ
 
 ベンチマークなどで使い回す CSV を、`dataset-v1` のようなタグのリリースに置く。Actions の成果物と違い、保持期限がない。
