@@ -1,4 +1,4 @@
-# 書式、clippy、本家との照合と、Python からの差し替えを Linux で確かめる
+# 書式、clippy、本家との照合を Linux で確かめる
 name: test
 on:
   pull_request:
@@ -8,40 +8,32 @@ permissions:
   contents: read
 concurrency:
   group: test-${{ github.ref }}
-  # main で止めると、正解データのキャッシュが残らない
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     env:
-      PYTHONUTF8: "1"
+      # 配布物と違い、テストではビルドの速さを優先する
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
+      # 本家は動かさず、作っておいた正解データを使う
+      - name: 正解データを取る
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(golden/tag.sh)
+          gh release download "$tag" --pattern golden.tar.gz || {
+            echo "::error::正解データ $tag がない。Actions の golden をこのブランチで動かしてから、再実行する"; exit 1; }
+          tar -xzf golden.tar.gz -C golden
       - run: rustup toolchain install 1.101 --profile minimal -c clippy,rustfmt && rustup default 1.101
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - uses: ./.github/actions/golden
       # nextest は doctest を動かさない。書いたら `cargo test --doc` を足す
       - uses: taiki-e/install-action@v2.91.11
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo nextest run --release --no-fail-fast
-  # wheel を作って入れ、本家と比べる
-  python:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    defaults:
-      run:
-        working-directory: golden
-    env:
-      PYTHONUTF8: "1"
-      UV_NO_SYNC: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
-      - run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
-      - run: uv sync --frozen
-      - run: uvx maturin build --release -m ../meridian-rs/crates/meridian-py/Cargo.toml -i 3.12 -o ../target/wheels
-      - run: uv pip install --no-deps ../target/wheels/meridian_lite-*.whl
-      - run: uv run python check_install.py

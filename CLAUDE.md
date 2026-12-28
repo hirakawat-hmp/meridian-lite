@@ -22,17 +22,16 @@ Google Meridian 2.3.0(MMM)を Rust で書き直し、GPU なしで速く、軽�
 
 ## 準備とテスト
 
-Rust 1.101 以上と [uv](https://docs.astral.sh/uv/) が要る。正解データ(約 100 MB)は git にないので、最初に作る。数分かかる。
+Rust 1.101 以上が要る。正解データ(約 50 MB)は git になく、本家で一度作ったものをリリースに置いてある。最初に取る。
 
 ```sh
-cd golden && uv sync
-uv run --no-sync python export.py && uv run --no-sync python export_media.py && uv run --no-sync python export_csv.py
-cd ..
+curl -fL "https://github.com/hirakawat-hmp/meridian-lite/releases/download/$(golden/tag.sh)/golden.tar.gz" | tar -xz -C golden
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
 ```
 
+- 正解データを作るファイル(`golden/tag.sh` に並ぶもの)を変えたら、コミットして push し、Actions の `golden` をそのブランチで動かしてから、`test` を再実行する。普段の自動テストでは本家を動かさない。
 - `meridian-core` の推定か `meridian-py` を変えたら、wheel を作り直して `check_install.py` も動かす([golden/README.md](golden/README.md))。`&` を付けて動かすと、中断のテストが失敗する。
 - レポートを変えたら、`cargo run --release -p meridian-report --example report -- <CSV> <出力先>` で作り、ブラウザで見て確かめる。
 - `golden/benchmark.py` か `.github/workflows/benchmark.yml` を変えて push すると、長いベンチマークが動く。
