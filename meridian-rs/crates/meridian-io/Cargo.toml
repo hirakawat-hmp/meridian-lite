@@ -6,11 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# 列名の対応(Columns)を、JSON の入力とその説明にするためのもの。既定では使わない
+schemars = ["dep:schemars"]
+
 [dependencies]
 csv = "1"
 # 日本語版 Excel が保存する Shift-JIS の CSV を読むため
 encoding_rs = "0.8"
 meridian-core = { path = "../meridian-core", features = ["serde"] }
+schemars = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip がないと、読み戻した小数が最後の桁でずれることがある
 serde_json = { version = "1", features = ["float_roundtrip"] }

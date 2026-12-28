@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["meridian-rs/crates/meridian-core", "meridian-rs/crates/meridian-io", "meridian-rs/crates/meridian-report", "meridian-rs/crates/meridian-py"]
+members = ["meridian-rs/crates/meridian-core", "meridian-rs/crates/meridian-io", "meridian-rs/crates/meridian-report", "meridian-rs/crates/meridian-mcp", "meridian-rs/crates/meridian-py"]
 
 [workspace.package]
 edition = "2024"

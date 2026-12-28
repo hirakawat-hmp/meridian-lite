@@ -13,32 +13,44 @@ use std::{
 
 use csv::StringRecord;
 use encoding_rs::SHIFT_JIS;
+use serde::Deserialize;
 
 use crate::{Dataset, Error, Result, Series, ensure};
 
 /// 列名の対応。`geo` が `None` なら全国モデル。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct Columns {
     pub geo: Option<String>,
     pub time: String,
     pub kpi: String,
     /// KPI が売上そのものか。`false` なら件数など
+    #[serde(default)]
     pub kpi_is_revenue: bool,
     pub revenue_per_kpi: Option<String>,
     /// 地域別のモデルでは必須。全国モデルでは使わない
     pub population: Option<String>,
+    #[serde(default)]
     pub media: Vec<PaidColumns>,
+    #[serde(default)]
     pub rf: Vec<RfColumns>,
+    #[serde(default)]
     pub organic_media: Vec<OrganicColumns>,
+    #[serde(default)]
     pub organic_rf: Vec<OrganicRfColumns>,
     /// 広告以外の施策。列名がチャネル名になる
+    #[serde(default)]
     pub non_media: Vec<String>,
     /// 統制変数
+    #[serde(default)]
     pub controls: Vec<String>,
 }
 
 /// 有料の広告の1チャネル。`name` はチャネル名で、ほかは列名。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct PaidColumns {
     pub name: String,
     pub impressions: String,
@@ -46,7 +58,9 @@ pub struct PaidColumns {
 }
 
 /// リーチとフリークエンシーの1チャネル。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct RfColumns {
     pub name: String,
     pub reach: String,
@@ -55,14 +69,18 @@ pub struct RfColumns {
 }
 
 /// オーガニックの広告の1チャネル。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct OrganicColumns {
     pub name: String,
     pub impressions: String,
 }
 
 /// オーガニックのリーチとフリークエンシーの1チャネル。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct OrganicRfColumns {
     pub name: String,
     pub reach: String,
@@ -193,6 +211,33 @@ fn records(text: &str) -> Result<(StringRecord, Vec<Row>)> {
     Ok((header, rows))
 }
 
+/// CSV の見出しと、先頭の数行。列の対応を決めるために見る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub columns: Vec<String>,
+    /// データの行の数
+    pub n_rows: usize,
+    /// 先頭の行。多くても3行
+    pub rows: Vec<Vec<String>>,
+}
+
+impl Preview {
+    pub fn read_csv(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = read_bytes(path.as_ref())?;
+        let (header, rows) = records(&decode(&bytes)?.0)?;
+        let texts = |record: &StringRecord| record.iter().map(str::to_owned).collect();
+        Ok(Self {
+            columns: texts(&header),
+            n_rows: rows.len(),
+            rows: rows.iter().take(3).map(|row| texts(&row.fields)).collect(),
+        })
+    }
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| Error(format!("{} を読めません: {e}", path.display())))
+}
+
 /// 列名と、その位置
 #[derive(Clone)]
 struct Column<'a> {
@@ -288,10 +333,7 @@ fn unique<'a>(names: impl Iterator<Item = &'a str>, what: &str) -> Result<()> {
 impl Dataset {
     /// CSV のファイルを読む。
     pub fn read_csv(path: impl AsRef<Path>, columns: &Columns) -> Result<Self> {
-        let path = path.as_ref();
-        let bytes = std::fs::read(path)
-            .map_err(|e| Error(format!("{} を読めません: {e}", path.display())))?;
-        Self::parse_csv(&bytes, columns)
+        Self::parse_csv(&read_bytes(path.as_ref())?, columns)
     }
 
     /// CSV の中身を読む。
