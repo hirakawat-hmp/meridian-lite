@@ -34,7 +34,7 @@ cargo test --release
 - 正解データを作るファイル(`golden/tag.sh` に並ぶもの)を変えたら、コミットして push し、Actions の `golden` をそのブランチで動かしてから、`test` を再実行する。普段の自動テストでは本家を動かさない。
 - `meridian-core` の推定か `meridian-py` を変えたら、wheel を作り直して `check_install.py` も動かす([golden/README.md](golden/README.md))。`&` を付けて動かすと、中断のテストが失敗する。
 - レポートを変えたら、`cargo run --release -p meridian-report --example report -- <CSV> <出力先>` で作り、ブラウザで見て確かめる。
-- `golden/benchmark.py` か `.github/workflows/benchmark.yml` を変えて push すると、長いベンチマークが動く。
+- ベンチマークは、Actions の `benchmark` を手動で動かす。普段は Rust だけを測り、倍率が要るときだけ、本家も同じマシンで測る。
 
 ## 変更の進め方
 
