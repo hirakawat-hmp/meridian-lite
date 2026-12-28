@@ -13,6 +13,7 @@ uv run python export_datasets.py   # out/datasets/ に 検証用の CSV。下の
 uv run python export_funnel.py     # out/datasets/ に、効果の正解が分かるフルファネルの CSV
 uv run python check_golden.py      # 正解データを NumPy だけで検算(全部の書き出し後)
 uv run python truth.py             # 勾配が桁落ちする成分を、60桁の十進数で計算し直す
+uv run python memory.py stock geo  # CSV からレポートまでの最大メモリ。使い方はファイルの先頭
 uv run python profile_stock.py     # 本家の勾配の時間と回数。large を付けると、大きいモデルの時間
 ```
 
