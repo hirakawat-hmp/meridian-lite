@@ -11,16 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use meridian_core::{Analysis, Monitor, OptimizeOptions, Rhat, Scenario, Selection, sample};
-use meridian_io::{Dataset, FittedModel, csv_header};
-use meridian_report::{optimization_report, results_report};
+use meridian_core::{Analysis, Monitor, OptimizeOptions, Scenario, Selection, sample};
+use meridian_io::{Dataset, FittedModel, Settings, template};
+use meridian_report::{
+    convergence, optimization_report, optimization_text, results_report, results_text,
+};
 
 mod args;
-mod settings;
-mod text;
 
 use args::Args;
-use settings::Settings;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -110,7 +109,7 @@ fn write_new(path: &Path, text: &str) -> Result<()> {
 fn init(args: &Args) -> Result<String> {
     let [csv, out] = args.paths("init <CSV> <設定.toml>")?;
     check_new(out)?;
-    write_new(out, &settings::template(csv, out, &csv_header(csv)?)?)?;
+    write_new(out, &template(csv, out)?)?;
     Ok(format!(
         "{0} を作りました。列の役割を確かめて直してから、次を実行してください。\n  \
          meridian-lite fit {0} <モデル>\n",
@@ -122,7 +121,7 @@ fn fit(args: &Args) -> Result<String> {
     let [path, out] = args.paths("fit <設定.toml> <モデル>")?;
     check_new(out)?;
     let settings = Settings::read(path)?;
-    let data = Dataset::read_csv(&settings.csv, &settings.columns)?;
+    let data = settings.read_csv()?;
     data.warnings.iter().for_each(|w| eprintln!("注意: {w}"));
     let (first, last) = ends(&data)?;
     eprintln!(
@@ -164,23 +163,6 @@ fn ends(data: &Dataset) -> Result<(&str, &str)> {
     }
 }
 
-/// 収束の確認。結果の前に、必ず出す
-fn convergence(analysis: &Analysis) -> String {
-    let rhat = analysis.rhat().max();
-    let verdict = if rhat < Rhat::LIMIT {
-        ""
-    } else if rhat >= Rhat::LIMIT {
-        "⚠ 収束していません。この結果は使わず、設定の adapt と keep を増やすか、データを見直してください。\n"
-    } else {
-        "⚠ 収束を確認できません。チェーンを2本以上にして、推定し直してください。\n"
-    };
-    format!(
-        "{verdict}収束の目安: 最大の R-hat {rhat:.3}({} 未満が必要)、発散 {} 回\n",
-        Rhat::LIMIT,
-        analysis.divergences()
-    )
-}
-
 /// モデルを読み、選んだ期間で `f` を動かす。`f` は、表と HTML を返す
 fn view(
     args: &Args,
@@ -202,14 +184,7 @@ fn view(
         ..default
     };
     let analysis = fitted.analysis()?;
-    let (table, page) = f(data, &analysis, &settings)?;
-    let mut out = format!(
-        "期間: {} 〜 {}({} 期間)\n{}\n{table}",
-        data.times()[times[0]],
-        data.times()[times[times.len() - 1]],
-        times.len(),
-        convergence(&analysis)
-    );
+    let (mut out, page) = f(data, &analysis, &settings)?;
     if let (Some(path), Some(page)) = (html, page) {
         write_new(path, &page)?;
         out += &format!("\nレポート: {}\n", path.display());
@@ -219,7 +194,7 @@ fn view(
 
 fn report(args: &Args) -> Result<String> {
     view(args, "report <モデル> [HTML]", |data, analysis, settings| {
-        let table = text::results(data, analysis, settings)?;
+        let table = results_text(data, analysis, settings)?;
         let html = args.has_second_path().then(|| results_report(data, analysis, settings));
         Ok((table, html.transpose()?))
     })
@@ -245,6 +220,6 @@ fn optimize(args: &Args) -> Result<String> {
         })?;
         let html =
             args.has_second_path().then(|| optimization_report(data, analysis, &best, settings));
-        Ok((text::optimization(data, &best, settings), html.transpose()?))
+        Ok((optimization_text(data, analysis, &best, settings), html.transpose()?))
     })
 }

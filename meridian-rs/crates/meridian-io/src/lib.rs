@@ -1,14 +1,16 @@
-//! CSV の読み込みと、学習したモデルの保存。計算は `meridian-core` がする。
+//! CSV と設定の読み込みと、学習したモデルの保存。計算は `meridian-core` がする。
 
 use std::fmt;
 
 mod dataset;
 mod file;
 mod read;
+mod settings;
 
 pub use dataset::{Dataset, Series, funnel_links, per_channel};
 pub use file::FittedModel;
 pub use read::{Columns, OrganicColumns, OrganicRfColumns, PaidColumns, RfColumns, csv_header};
+pub use settings::{Settings, template};
 
 /// 読めない、使えない理由。
 #[derive(Debug, Clone, PartialEq, Eq)]

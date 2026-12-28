@@ -83,6 +83,10 @@ jobs:
           "$bin" fit s.toml m
           "$bin" report m r.html
           "$bin" optimize m o.html
+      - name: wheel だけを入れて、本家なしの入口をコマンドと比べる
+        run: >-
+          uv run --no-project --python 3.12 --with dist/meridian_lite-*.whl --with pandas
+          python golden/check_standalone.py meridian-lite-${{ matrix.name }}/meridian-lite${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: wheel を入れて、本家からの差し替えを比べる
         working-directory: golden
         run: |

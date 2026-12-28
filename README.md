@@ -104,16 +104,37 @@ meridian-lite optimize my.model plan.html               # 予算の配分案
 
 手元に CSV がなければ、付属の模擬データ `golden/data/geo_media.csv` で試せます。
 
-### Python のコードはそのままで、推定だけを速く
+### Python だけで、CSV からレポートまで
 
-本家を使っているコードに2行足すと、`sample_posterior()` の計算が Rust に替わります。分析、最適化、図は本家のまま動きます。
-
-[uv](https://docs.astral.sh/uv/) でビルドし、`google-meridian==2.3.0` が入っている環境に入れます。
+本家は要りません。ほかに入るパッケージもありません。[uv](https://docs.astral.sh/uv/) でビルドして入れます。
 
 ```sh
 uvx maturin build --release -m meridian-rs/crates/meridian-py/Cargo.toml -o target/wheels
 uv pip install target/wheels/meridian_lite-*.whl
 ```
+
+```python
+import meridian_lite as ml
+
+ml.init("data.csv", "settings.toml")      # 設定ファイルのひな形を作る。開いて、列の役割を直す
+model = ml.fit("settings.toml")           # 推定する
+model.save("my.model")                    # ml.load("my.model") で読み直せる
+
+print(model.report("results.html"))       # 当てはまり、貢献、ROI
+print(model.optimize("plan.html", budget=100_000_000))  # 予算の配分案
+```
+
+- 設定ファイルと保存したモデルは、コマンドと同じものです。結果も同じになります。
+- pandas の DataFrame も渡せます。`ml.fit("settings.toml", df)`。設定は、同じ形の dict でも書けます。
+- `report()` と `optimize()` の戻り値は、`print()` で表、ノートブックではレポートが見られます。`pandas.DataFrame(結果.rows)` で、チャネルごとの値を表にできます。
+- 収束していないときは、警告が出ます。`model.converged` でも確かめられます。
+- HTML とモデルは、前からあるファイルを置き換えます。`init()` だけは置き換えません。
+
+### 本家のコードはそのままで、推定だけを速く
+
+本家を使っているコードに2行足すと、`sample_posterior()` の計算が Rust に替わります。分析、最適化、図は本家のまま動きます。
+
+同じ wheel を、`google-meridian==2.3.0` が入っている環境に入れます。
 
 ```python
 import meridian_lite
@@ -131,18 +152,18 @@ mmm.sample_posterior(n_chains=4, n_adapt=1000, n_burnin=500, n_keep=1000)
 
 ## できること
 
-| | Python から差し替え | Rust だけ |
+| | 本家の推定を差し替え | meridian-lite だけ |
 |---|---|---|
 | 推定(NUTS) | Rust | Rust |
 | ROI、貢献度、反応曲線などの分析 | 本家 | Rust |
 | 予算最適化 | 本家 | Rust |
 | レポート | 本家 | Rust(日本語の HTML) |
 | 本家のインストール | 要る | 要らない |
-| 入口 | `meridian_lite.install()` | コマンド `meridian-lite`。MCP サーバーも足す予定 |
+| 入口 | `meridian_lite.install()` | コマンド `meridian-lite` と、Python の `meridian_lite.fit()`。MCP サーバーも足す予定 |
 
 - **モデル**: 地域別と全国。有料の広告、リーチとフリークエンシー、オーガニック、広告以外の施策、統制変数。
 - **まだ対応していないもの**: ホールドアウト、較正期間、時間で変わる広告効果など。一覧は[設計](docs/design.md#最初に対応する範囲)にあります。
-- **コマンドではまだ指定できないもの**: 事前分布(本家の既定値を使います)、フルファネルの合成、チャネルごとの予算の制約。
+- **コマンドと `fit()` ではまだ指定できないもの**: 事前分布(本家の既定値を使います)、フルファネルの合成、チャネルごとの予算の制約。
 
 ## 本家と合うことの確かめ方
 

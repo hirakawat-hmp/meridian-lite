@@ -10,7 +10,7 @@ GPU を使わなくても、CPU だけで十分に速く、軽い MMM を作る�
 
 - 本家、JAX、TensorFlow を配布物に入れない。
 - MCP の形式は、最後に改めて議論して決める。今の案は、`meridian-core` を直接使う Rust の実行ファイル1つ。相手の PC に Python が要らない。
-- Python から使う形は、本家と一緒に使う差し替えとして残す。MCP と Python は、同じ `meridian-core` の別の入口にする。
+- Python から使う形は、本家なしで動く `fit()` などと、本家と一緒に使う差し替え `install()` の2つ。MCP と Python は、同じ `meridian-core` の別の入口にする。
 - 遅い CPU、少ないコア、Windows でも測る。この Mac の数字だけで決めない。
 
 | 目的 | 測り方 | 本家の今の値(Apple M5 Pro、CPU) |
@@ -31,8 +31,9 @@ GPU を使わなくても、CPU だけで十分に速く、軽い MMM を作る�
 | | 差し替え(作成済み) | 単体(作成済み。これが製品) |
 |---|---|---|
 | 使う人 | Python を書く人 | すべての利用者 |
-| 使い方 | `meridian_lite.install()` | Rust の実行ファイル1つ。入口はコマンドと MCP |
-| Python、本家、JAX、TensorFlow | 要る | **要らない** |
+| 使い方 | `meridian_lite.install()` | Rust の実行ファイル1つ(コマンドと MCP)か、Python の `meridian_lite.fit()` |
+| 本家、JAX、TensorFlow | 要る | **要らない** |
+| Python | 要る | 実行ファイルは**要らない** |
 | 速さ | ○(推定だけ) | ○ |
 | 小ささとメモリ | × | ○ |
 | 今までの Python コード | そのまま動く | 動かない |
@@ -88,6 +89,8 @@ flowchart TD
 flowchart TD
   PY["meridian_lite<br>Python パッケージ"] --> B["meridian-py<br>Python との境目"]
   B --> CORE["meridian-core<br>モデル、NUTS、分析、予算最適化"]
+  B --> IO
+  B --> REP
   CLI["meridian-cli<br>コマンド meridian-lite"] --> IO["meridian-io<br>CSV とモデルの保存"]
   CLI --> REP["meridian-report<br>HTML レポート"]
   CLI --> CORE
@@ -98,11 +101,11 @@ flowchart TD
 
 | 部品 | すること | しないこと |
 |---|---|---|
-| `meridian_lite`(Python) | `install()`、対応している設定かの判定、事前分布の読み取り、本家への切り替え | 数値計算 |
+| `meridian_lite`(Python) | 本家なしの入口(`fit()` など)、`install()`、`install()` で対応している設定かの判定、事前分布の読み取り、本家への切り替え | 数値計算 |
 | `meridian-py`(Rust) | NumPy 配列と Rust の変換、エラーの変換 | モデルの計算、設定の判定 |
-| `meridian-cli`(Rust) | コマンドの引数、設定ファイル、ターミナルに出す表 | モデルの計算、設定の判定 |
-| `meridian-io`(Rust) | CSV の読み込み、推定したモデルの保存と読み込み | モデルの計算 |
-| `meridian-report`(Rust) | 分析と予算最適化の結果を HTML にする | 値の計算 |
+| `meridian-cli`(Rust) | コマンドの引数 | モデルの計算、設定の判定 |
+| `meridian-io`(Rust) | CSV と設定ファイルの読み込み、推定したモデルの保存と読み込み | モデルの計算 |
+| `meridian-report`(Rust) | 分析と予算最適化の結果を、HTML と文字の表にする | 値の計算 |
 | `meridian-core`(Rust) | データの型、前処理、対数密度、勾配、NUTS、分析、予算最適化 | Python、CSV、HTML のことは知らない |
 
 ## ディレクトリ
@@ -174,7 +177,8 @@ Python と Rust の行き来は、推定1回につきほぼ1往復にする。�
 ユーザーが決めたこと:
 
 - まず Python から使えるようにする(済み)。
-- **製品は Rust だけにする。** 本家なしで既存の Python コードを動かす版は作らない。Python 向けは、本家と一緒に使う `install()` を残す(2026-12-28)。
+- **計算はすべて Rust にする。** 本家の推定だけを差し替える `install()` は残す(2026-12-28)。
+- 最初の版 v0.1.0 の前に、本家なしで `pip install` だけで動く Python の入口を作る(2026-12-28)。本家と同じ import で動く形は目指さない。
 - Rust は、コアと Python との接続で crate を分ける。
 - 目的は、CPU での速さ、小ささ、メモリの少なさ。
 - 速さは、実行時間と、有効サンプル数あたりの時間の2つで見る。

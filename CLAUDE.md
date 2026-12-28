@@ -9,6 +9,7 @@ Google Meridian 2.3.0(MMM)を Rust で書き直し、GPU なしで速く、軽�
 - 計算と判定は `meridian-core` に書く。`meridian-core` は Python、CSV、HTML のことを知らない。
 - 本家の Python コードは写さず、製品にも入れない。本家を使うのは、正解データ作りとベンチマークだけ。
 - `meridian_lite.install()`(本家の推定だけを差し替える)は残す。本家のインターフェースを変えない。
+- `meridian_lite` のほかの入口(`fit()` など)は、本家なしで動かす。本家と同じ import で動く形は目指さない。
 - 本家と値を合わせる。許す誤差を、黙って緩めない。合わないときは原因を調べ、理由をテストに書く。
 - 未対応の設定は、近い設定に読み替えず、理由を示してエラーにする。
 - Blood は速さを比べる実験だけに使う。
@@ -32,7 +33,7 @@ cargo test --release
 ```
 
 - 正解データを作るファイル(`golden/tag.sh` に並ぶもの)を変えたら、コミットして push し、Actions の `golden` をそのブランチで動かしてから、`test` を再実行する。普段の自動テストでは本家を動かさない。
-- `meridian-core` の推定か `meridian-py` を変えたら、wheel を作り直して `check_install.py` も動かす([golden/README.md](golden/README.md))。`&` を付けて動かすと、中断のテストが失敗する。
+- `meridian-core` の推定か `meridian-py` を変えたら、wheel を作り直して `check_install.py` と `check_standalone.py` も動かす([golden/README.md](golden/README.md))。`&` を付けて動かすと、中断のテストが失敗する。
 - レポートを変えたら、`cargo run --release -p meridian-report --example report -- <CSV> <出力先>` で作り、ブラウザで見て確かめる。
 - ベンチマークは、Actions の `benchmark` を手動で動かす。普段は Rust だけを測り、倍率が要るときだけ、本家も同じマシンで測る。
 
