@@ -36,9 +36,52 @@ from meridian.analysis import analyzer, optimizer
 | `meridian-py` | 前処理した値、分析、予算最適化を、NumPy の配列で受け渡す |
 | `meridian_lite/compat/`(Python) | 本家と同じ名前のクラス、引数の確認、`xarray.Dataset` と `DataFrame` の組み立て |
 
-- 依存は `pip install meridian-lite[compat]` だけに足す。`numpy`、`pandas`、`xarray` で約 110 MB(Linux x86-64)。本体の依存は 0 のままにする。
-- 本家の `inference_data` は ArviZ の型で、ArviZ を入れると約 310 MB になる。結果は中では `xarray` で持ち、`mmm.inference_data` を読んだときだけ ArviZ を使う。入っていなければ、入れ方を示してエラーにする。
+- NumPy、pandas、xarray、ArviZ は計算に使わない。[利用者に返すときだけ](#numpypandasxarray-の扱い)読み込む。
 - 事前分布は、`backend.tfd.LogNormal(0.2, 0.9)` の形で書ける小さなクラスを自作する。TensorFlow Probability の分布を渡されたら、種類とパラメータだけを読み取る。こちらからは読み込まない。
+
+## NumPy、pandas、xarray の扱い
+
+**受け取る側は読み込まず、返す側は必要なときだけ本物を読み込む。** 中では Rust の値のまま持つ。CSV を渡して、推定、最適化、HTML のレポートまで進む使い方なら、3つともなくてよい形にする。
+
+**本家での使われ方**(2.3.0。`load`、`spec`、`model`、`analyzer`、`optimizer` から import をたどった 34 ファイル。`backend`、図、診断、`schema`、`eda` は除く。2026-12-28)
+
+| ライブラリ | 関数の種類 | 書かれた箇所 | 主な使い道 |
+|---|--:|--:|---|
+| NumPy | 88 | 609 | 計算。Rust で済ませるので要らない |
+| pandas | 10 | 24 | 入力の並べ替えと、表の組み立て |
+| xarray | 5 | 29 | `DataArray` と `Dataset` の組み立てと結合 |
+| ArviZ | 3 | 6 | `InferenceData` の組み立て |
+
+- `np.sum` のように、ライブラリの名前から呼ぶものだけの数。`df.groupby()` のように、値から呼ぶものは含まない。
+- 値から呼ぶものは、データ作成から最適化までを動かして記録した。通った範囲で、pandas が 39 種類、xarray が 54 種類。大半は、入力の並べ替えと途中の計算で、Rust で済ませれば要らない。
+
+**利用者との境目に出る型**(上の公開クラスの、メソッドと属性の戻り値の数)
+
+| 型 | 数 | 例 |
+|---|--:|---|
+| 配列(`backend.Tensor`、`np.ndarray`) | 38 | `roi`、`incremental_outcome`、`mmm.kpi` |
+| `xr.DataArray` | 16 | `input_data.geo`、`get_aggregated_spend` |
+| `xr.Dataset` | 15 | `summary_metrics`、`response_curves`、`optimized_data` |
+| `pd.DataFrame` | 3 | `rhat_summary`、`adstock_decay`、`hill_curves` |
+| `az.InferenceData` | 2 | `mmm.inference_data` |
+
+- 公式ノートブック3つのコードが、返ってきた xarray の値に直接していたのは、`.values` と `.shape` だけだった。例が少ないので、`.sel()` や `.to_dataframe()` を使わないとは言えない。
+- 引数で受け取るのは、`DataFrame`、`DataArray`、配列。
+
+**受け取る側:** 渡されたオブジェクト自身の `.to_numpy()` や `.values` を呼び、中のメモリを直接読む。こちらからは何も import しない。試作では、整数、小数、欠損、日付、文字、カテゴリの列と `DataArray` を、正しく取り出せた。3,120 行 × 40 列で約 1 ミリ秒(CSV に書き出して渡すと 115 ミリ秒。クラウドの Linux、1回)。
+
+**返す側の3案**
+
+| 案 | 増える大きさ | 判断 |
+|---|---|---|
+| 最初から本物に依存する | 全員に約 110 MB | 使わない人にも入る |
+| 絞った型を自作する | ほぼ 0 | 採らない。`.sel()`、計算、結合、図のライブラリへの受け渡しなど、範囲の外で止まる。型の判定(`isinstance`)にも通らない |
+| **必要なときだけ本物を読み込む** | 使う人だけ | **採る。** 返す値は本物なので、今までのコードが止まらない |
+
+- 配列を返すときは NumPy、表は pandas、`Dataset` と `DataArray` は xarray、`mmm.inference_data` は ArviZ を、その場で読み込む。入っていなければ、入れ方を示してエラーにする。
+- `DataFrame` を渡す人の環境には、NumPy と pandas がもうある。足すのは xarray だけで、増えるのは約 8 MB。何もない環境に xarray を入れると、pandas と NumPy も付いてきて約 110 MB になる。ArviZ も入れると約 310 MB(どれも Linux x86-64)。
+- 全部をまとめて入れたい人のために、`pip install meridian-lite[compat]` で xarray まで入るようにする。何も付けなければ、依存は 0 のまま。
+- `optimize()` の結果なども、表を読まれるまでは組み立てない。
 
 ## 最初に対応する範囲
 
@@ -87,7 +130,7 @@ from meridian.analysis import analyzer, optimizer
 | 段階 | 作るもの | 完了条件 |
 |---|---|---|
 | C1 | import の向け替え、引数を照合する仕組み、`constants` | 本家のある環境とない環境で、上の書き方が動く。未対応のものはエラーになる |
-| C2 | `InputData`、`load`、`DataFrameInputDataBuilder` | 同じ表から、本家と同じ値、次元、座標になる。CSV の入口と同じ推定結果になる |
+| C2 | `InputData`、`load`、`DataFrameInputDataBuilder` | 同じ表から、本家と同じ値、次元、座標になる。CSV を渡すだけなら、NumPy、pandas、xarray のない環境でも動く。CSV の入口と同じ推定結果になる |
 | C3 | `PriorDistribution`、`ModelSpec`、`Meridian`、`sample_posterior` | 前処理の値が本家と合う。`posterior` の変数名、次元、座標、型が本家と同じ |
 | C4 | `sample_prior` と `Analyzer` | 同じサンプルから、本家と同じ値、同じ形の表が出る |
 | C5 | `BudgetOptimizer` と `OptimizationResults` | 本家と配分が完全に一致する。RF Demo の、図、本家のレポート、`meridian_serde` を除く部分が、書き方を変えずに動く |
